@@ -1,10 +1,11 @@
 //! Pit several LLM command-line agents against each other on one task and let a
 //! judge LLM pick the winner.
 //!
-//! Each competitor runs, one after another, in its own fresh temporary directory
-//! so it cannot see the other entries. Finished work is moved into
-//! `<out>/arena/entry-N`; the judge then runs inside `<out>/arena` and only sees
-//! anonymous entry labels, never model names.
+//! Competitors run in parallel, each in its own fresh temporary directory so it
+//! cannot see the other entries, and each under its own time limit. Every entry,
+//! finished, failed or cut off at the limit, is moved into `<out>/arena/entry-N`
+//! and judged as it stands. The judge runs inside `<out>/arena` with no time
+//! limit and only sees anonymous entry labels, never model names.
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -19,14 +20,14 @@ use std::time::{Duration, Instant};
 /// Placeholder in a command's arguments that is replaced by the prompt text.
 pub const PROMPT_PLACEHOLDER: &str = "{prompt}";
 
-/// One LLM agent: a display name and the argv that runs it.
+/// A competing LLM agent.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Agent {
+pub struct Competitor {
     pub name: String,
     /// Program and arguments; one argument must contain `{prompt}`.
     pub command: Vec<String>,
-    /// Seconds the agent may run before it is killed.
+    /// Seconds the competitor may work before it is stopped and its partial work judged.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
 }
@@ -35,12 +36,21 @@ fn default_timeout_secs() -> u64 {
     300
 }
 
+/// The judging LLM agent. It has no time limit.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Judge {
+    pub name: String,
+    /// Program and arguments; one argument must contain `{prompt}`.
+    pub command: Vec<String>,
+}
+
 /// Contents of the TOML config file.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub competitors: Vec<Agent>,
-    pub judge: Agent,
+    pub competitors: Vec<Competitor>,
+    pub judge: Judge,
     /// Skills competitors are told to use on UI tasks (`--ui`).
     #[serde(default = "default_ui_skills")]
     pub ui_skills: Vec<String>,
@@ -48,6 +58,16 @@ pub struct Config {
 
 fn default_ui_skills() -> Vec<String> {
     vec!["hallmark".to_owned()]
+}
+
+fn check_agent(name: &str, command: &[String]) -> Result<()> {
+    ensure!(!name.trim().is_empty(), "agent name must not be empty");
+    ensure!(!command.is_empty(), "agent '{name}' has an empty command");
+    ensure!(
+        command.iter().any(|a| a.contains(PROMPT_PLACEHOLDER)),
+        "agent '{name}' command has no {PROMPT_PLACEHOLDER} argument"
+    );
+    Ok(())
 }
 
 impl Config {
@@ -66,45 +86,42 @@ impl Config {
             "need at least two competitors, found {}",
             config.competitors.len()
         );
+        check_agent(&config.judge.name, &config.judge.command)?;
         let mut names = HashSet::new();
-        for agent in config.competitors.iter().chain([&config.judge]) {
+        for c in &config.competitors {
+            check_agent(&c.name, &c.command)?;
             ensure!(
-                !agent.name.trim().is_empty(),
-                "agent name must not be empty"
+                c.timeout_secs > 0,
+                "competitor '{}' timeout_secs must be positive",
+                c.name
             );
             ensure!(
-                !agent.command.is_empty(),
-                "agent '{}' has an empty command",
-                agent.name
-            );
-            ensure!(
-                agent.command.iter().any(|a| a.contains(PROMPT_PLACEHOLDER)),
-                "agent '{}' command has no {PROMPT_PLACEHOLDER} argument",
-                agent.name
-            );
-            ensure!(
-                agent.timeout_secs > 0,
-                "agent '{}' timeout_secs must be positive",
-                agent.name
-            );
-        }
-        for agent in &config.competitors {
-            ensure!(
-                names.insert(agent.name.as_str()),
+                names.insert(c.name.as_str()),
                 "duplicate competitor name '{}'",
-                agent.name
+                c.name
             );
         }
         Ok(config)
     }
 }
 
-/// How one competitor's run ended.
+/// How an agent's run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finish {
+    /// Exited with status 0.
+    Completed,
+    /// Could not start, or exited non-zero.
+    Failed,
+    /// Stopped at its time limit.
+    TimedOut,
+}
+
+/// One competitor's entry. Every entry is judged, however its run ended.
 #[derive(Debug)]
 pub struct Entry {
     pub label: String,
     pub name: String,
-    pub succeeded: bool,
+    pub finish: Finish,
 }
 
 /// Result of a whole match.
@@ -117,11 +134,12 @@ pub struct Outcome {
 }
 
 /// Text sent to every competitor.
-pub fn competitor_prompt(task: &str, skills: &[String]) -> String {
+pub fn competitor_prompt(task: &str, skills: &[String], timeout_secs: u64) -> String {
     let mut prompt = format!(
         "{task}\n\n---\nWork only inside the current directory. Write every file you \
          produce there. Your result will be judged against other entries, so deliver \
-         your best, complete work.\n"
+         your best, complete work. You have {timeout_secs} seconds; when time runs out \
+         you are stopped and whatever is in the directory is judged.\n"
     );
     if !skills.is_empty() {
         prompt.push_str(&format!("Use these skills: {}.\n", skills.join(", ")));
@@ -160,11 +178,17 @@ pub fn parse_winner(verdict: &str) -> Option<&str> {
         .filter(|label| !label.is_empty())
 }
 
-/// Run `agent` in `dir`, sending stdout and stderr to `log`. Returns whether it
-/// exited 0 within its time limit; on timeout its whole process group is killed.
-fn run_agent(agent: &Agent, prompt: &str, dir: &Path, log: &Path) -> Result<bool> {
-    let args: Vec<String> = agent
-        .command
+/// Run `command` in `dir`, sending stdout and stderr to `log`. With a `limit`,
+/// the command's whole process group is killed when the limit passes.
+fn run_agent(
+    name: &str,
+    command: &[String],
+    prompt: &str,
+    dir: &Path,
+    log: &Path,
+    limit: Option<Duration>,
+) -> Result<Finish> {
+    let args: Vec<String> = command
         .iter()
         .map(|a| a.replace(PROMPT_PLACEHOLDER, prompt))
         .collect();
@@ -179,14 +203,21 @@ fn run_agent(agent: &Agent, prompt: &str, dir: &Path, log: &Path) -> Result<bool
         // Own process group, so a timeout also kills the agent's subprocesses.
         .process_group(0)
         .spawn()
-        .with_context(|| format!("starting '{}' ({})", agent.name, args[0]))?;
-    let deadline = Instant::now() + Duration::from_secs(agent.timeout_secs);
-    loop {
-        if let Some(status) = child.try_wait().context("waiting for agent")? {
-            return Ok(status.success());
+        .with_context(|| format!("starting '{name}' ({})", args[0]))?;
+    let finished = |status: std::process::ExitStatus| {
+        if status.success() {
+            Finish::Completed
+        } else {
+            Finish::Failed
         }
-        if Instant::now() >= deadline {
-            break;
+    };
+    let Some(limit) = limit else {
+        return Ok(finished(child.wait().context("waiting for agent")?));
+    };
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().context("waiting for agent")? {
+            return Ok(finished(status));
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -195,11 +226,57 @@ fn run_agent(agent: &Agent, prompt: &str, dir: &Path, log: &Path) -> Result<bool
     // names the group created by process_group(0), whose leader we have not reaped.
     unsafe { libc::kill(-pgid, libc::SIGKILL) };
     child.wait().context("reaping timed-out agent")?;
-    eprintln!("'{}' timed out after {}s", agent.name, agent.timeout_secs);
-    Ok(false)
+    Ok(Finish::TimedOut)
 }
 
-/// Run every competitor in series, then the judge. All output goes under `out`.
+/// Run one competitor in a fresh work dir, then move that dir to `arena/<label>`.
+fn compete(
+    agent: &Competitor,
+    label: String,
+    task: &str,
+    skills: &[String],
+    arena: &Path,
+    logs: &Path,
+) -> Result<Entry> {
+    // Fresh dir outside `out`, so this competitor cannot find the other entries.
+    let work = tempfile::Builder::new()
+        .prefix("cagematch-")
+        .tempdir()
+        .context("creating work directory")?;
+    let log = logs.join(format!("{label}.log"));
+    let prompt = competitor_prompt(task, skills, agent.timeout_secs);
+    let limit = Duration::from_secs(agent.timeout_secs);
+    let finish = run_agent(
+        &agent.name,
+        &agent.command,
+        &prompt,
+        work.path(),
+        &log,
+        Some(limit),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("[{label}] {}: {e:#}", agent.name);
+        Finish::Failed
+    });
+    eprintln!("[{label}] {} done: {finish:?}", agent.name);
+    let work = work.keep();
+    let dest = arena.join(&label);
+    // shortcut: rename fails across filesystems; copy recursively if temp and out ever differ.
+    fs::rename(&work, &dest).with_context(|| {
+        format!(
+            "moving {} to {} (work left in place)",
+            work.display(),
+            dest.display()
+        )
+    })?;
+    Ok(Entry {
+        label,
+        name: agent.name.clone(),
+        finish,
+    })
+}
+
+/// Run all competitors in parallel, then the judge. All output goes under `out`.
 pub fn run_match(config: &Config, task: &str, skills: &[String], out: &Path) -> Result<Outcome> {
     let arena = out.join("arena");
     let logs = out.join("logs");
@@ -208,54 +285,36 @@ pub fn run_match(config: &Config, task: &str, skills: &[String], out: &Path) -> 
     }
     fs::write(out.join("task.md"), task).context("writing task.md")?;
 
-    let prompt = competitor_prompt(task, skills);
-    let mut entries = Vec::with_capacity(config.competitors.len());
-    for (i, agent) in config.competitors.iter().enumerate() {
-        let label = format!("entry-{}", i + 1);
-        eprintln!("[{label}] running {}", agent.name);
-        // Fresh dir outside `out`, so this competitor cannot find earlier entries.
-        let work = tempfile::Builder::new()
-            .prefix("cagematch-")
-            .tempdir()
-            .context("creating work directory")?;
-        let log = logs.join(format!("{label}.log"));
-        let succeeded = match run_agent(agent, &prompt, work.path(), &log) {
-            Ok(ok) => ok,
-            Err(e) => {
-                eprintln!("[{label}] {}: {e:#}", agent.name);
-                false
-            }
-        };
-        if !succeeded {
-            eprintln!("[{label}] {} failed; see {}", agent.name, log.display());
-        }
-        let work = work.keep();
-        let dest = arena.join(&label);
-        // shortcut: rename fails across filesystems; copy recursively if temp and out ever differ.
-        fs::rename(&work, &dest).with_context(|| {
-            format!(
-                "moving {} to {} (work left in place)",
-                work.display(),
-                dest.display()
-            )
-        })?;
-        entries.push(Entry {
-            label,
-            name: agent.name.clone(),
-            succeeded,
-        });
-    }
+    let entries = thread::scope(|scope| {
+        let handles: Vec<_> = config
+            .competitors
+            .iter()
+            .enumerate()
+            .map(|(i, agent)| {
+                let label = format!("entry-{}", i + 1);
+                eprintln!("[{label}] starting {}", agent.name);
+                let (arena, logs) = (&arena, &logs);
+                scope.spawn(move || compete(agent, label, task, skills, arena, logs))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("competitor thread panicked"))
+            .collect::<Result<Vec<Entry>>>()
+    })?;
 
     let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
     eprintln!("[judge] running {}", config.judge.name);
     let verdict_path = out.join("verdict.md");
     let judged = run_agent(
-        &config.judge,
+        &config.judge.name,
+        &config.judge.command,
         &judge_prompt(task, &labels),
         &arena,
         &verdict_path,
+        None,
     )?;
-    if !judged {
+    if judged != Finish::Completed {
         bail!(
             "judge '{}' failed; see {}",
             config.judge.name,
@@ -297,7 +356,7 @@ mod tests {
         let c = Config::parse(GOOD).unwrap();
         assert_eq!(c.competitors.len(), 2);
         assert_eq!(c.ui_skills, ["hallmark"]);
-        assert_eq!(c.judge.timeout_secs, 300);
+        assert_eq!(c.competitors[0].timeout_secs, 300);
     }
 
     #[test]
@@ -307,12 +366,17 @@ mod tests {
 
     #[test]
     fn rejects_bad_configs() {
-        let zero = GOOD.replace("name = \"j\"", "name = \"j\"\ntimeout_secs = 0");
+        let zero = GOOD.replace("name = \"b\"", "name = \"b\"\ntimeout_secs = 0");
         assert!(
             Config::parse(&zero)
                 .unwrap_err()
                 .to_string()
                 .contains("timeout")
+        );
+        let judge_limit = GOOD.replace("name = \"j\"", "name = \"j\"\ntimeout_secs = 9");
+        assert!(
+            Config::parse(&judge_limit).is_err(),
+            "judge has no time limit"
         );
         let one = GOOD.replacen("name = \"b\"", "name = \"a\"", 1);
         assert!(
@@ -366,9 +430,10 @@ mod tests {
 
     #[test]
     fn prompt_mentions_skills_only_when_given() {
-        assert!(!competitor_prompt("t", &[]).contains("skills"));
+        assert!(!competitor_prompt("t", &[], 300).contains("skills"));
         assert!(
-            competitor_prompt("t", &["hallmark".into()]).contains("Use these skills: hallmark.")
+            competitor_prompt("t", &["hallmark".into()], 300)
+                .contains("Use these skills: hallmark.")
         );
     }
 }

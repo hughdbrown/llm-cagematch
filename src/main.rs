@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use llm_cagematch::{Config, run_match};
+use llm_cagematch::{Config, Finish, run_match};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,7 +49,11 @@ fn main() -> Result<()> {
     let outcome = run_match(&config, &task, skills, &out)?;
 
     for e in &outcome.entries {
-        let status = if e.succeeded { "ok" } else { "FAILED" };
+        let status = match e.finish {
+            Finish::Completed => "completed",
+            Finish::Failed => "failed; judged as is",
+            Finish::TimedOut => "timed out; partial work judged",
+        };
         println!("{}  {}  ({status})", e.label, e.name);
     }
     match &outcome.winner {

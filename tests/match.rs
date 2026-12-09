@@ -1,11 +1,12 @@
-//! End-to-end match with shell scripts standing in for LLMs.
+//! End-to-end matches with shell scripts standing in for LLMs.
 
-use llm_cagematch::{Config, run_match};
+use llm_cagematch::{Config, Finish, run_match};
 use std::fs;
+use std::time::{Duration, Instant};
 
 #[test]
 fn runs_competitors_isolated_then_judges() {
-    // Competitors record their cwd and what they can see; the judge lists the arena.
+    // Competitors record their cwd and prompt; the judge lists the arena.
     let config = Config::parse(
         r#"
         [[competitors]]
@@ -26,11 +27,8 @@ fn runs_competitors_isolated_then_judges() {
     let outcome = run_match(&config, "build a thing", &["hallmark".into()], &out).unwrap();
 
     assert_eq!(outcome.winner.as_deref(), Some("alpha"));
-    assert!(outcome.entries[0].succeeded);
-    assert!(
-        !outcome.entries[1].succeeded,
-        "nonzero exit is a failure, not an abort"
-    );
+    assert_eq!(outcome.entries[0].finish, Finish::Completed);
+    assert_eq!(outcome.entries[1].finish, Finish::Failed);
     let arena = out.join("arena");
     for label in ["entry-1", "entry-2"] {
         let cwd = fs::read_to_string(arena.join(label).join("cwd.txt")).unwrap();
@@ -48,38 +46,88 @@ fn runs_competitors_isolated_then_judges() {
 }
 
 #[test]
-fn kills_agent_and_its_children_after_timeout() {
-    // The background subshell would write late.txt after 2s if it survived the kill.
+fn timed_out_competitor_is_stopped_and_its_partial_work_judged() {
+    // "slow" writes partial work, then would write late.txt from a child after 2s
+    // if the kill missed its process group.
     let config = Config::parse(
         r#"
         [[competitors]]
         name = "slow"
         timeout_secs = 1
-        command = ["sh", "-c", "(sleep 2; touch late.txt) & sleep 30", "{prompt}"]
+        command = ["sh", "-c", "echo draft > partial.txt; (sleep 2; touch late.txt) & sleep 30", "{prompt}"]
         [[competitors]]
         name = "fast"
         command = ["sh", "-c", "true", "{prompt}"]
         [judge]
         name = "judge"
-        command = ["sh", "-c", "echo 'WINNER: entry-2'", "{prompt}"]
+        command = ["sh", "-c", "cat entry-1/partial.txt; echo 'WINNER: entry-1'", "{prompt}"]
         "#,
     )
     .unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("run");
 
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let outcome = run_match(&config, "task", &[], &out).unwrap();
-    assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     assert!(
-        !outcome.entries[0].succeeded,
-        "timed-out agent counts as failed"
+        start.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        start.elapsed()
     );
-    assert_eq!(outcome.winner.as_deref(), Some("fast"));
+    assert_eq!(outcome.entries[0].finish, Finish::TimedOut);
+    assert_eq!(
+        outcome.winner.as_deref(),
+        Some("slow"),
+        "timed out is not disqualified"
+    );
+    assert!(
+        fs::read_to_string(&outcome.verdict_path)
+            .unwrap()
+            .contains("draft")
+    );
 
-    std::thread::sleep(std::time::Duration::from_millis(2500));
+    std::thread::sleep(Duration::from_millis(2500));
     assert!(
         !out.join("arena/entry-1/late.txt").exists(),
         "child survived the kill"
     );
+}
+
+#[test]
+fn competitors_run_in_parallel() {
+    let sleeper = r#"command = ["sh", "-c", "sleep 1", "{prompt}"]"#;
+    let config = Config::parse(&format!(
+        r#"
+        [[competitors]]
+        name = "a"
+        {sleeper}
+        [[competitors]]
+        name = "b"
+        {sleeper}
+        [[competitors]]
+        name = "c"
+        {sleeper}
+        [judge]
+        name = "judge"
+        command = ["sh", "-c", "echo 'WINNER: entry-3'", "{{prompt}}"]
+        "#
+    ))
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let start = Instant::now();
+    let outcome = run_match(&config, "task", &[], &tmp.path().join("run")).unwrap();
+    // In series this would take at least 3s.
+    assert!(
+        start.elapsed() < Duration::from_millis(2500),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        outcome
+            .entries
+            .iter()
+            .all(|e| e.finish == Finish::Completed)
+    );
+    assert_eq!(outcome.winner.as_deref(), Some("c"));
 }
