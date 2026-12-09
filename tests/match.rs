@@ -1,6 +1,6 @@
 //! End-to-end matches with shell scripts standing in for LLMs.
 
-use llm_cagematch::{Config, Event, Finish, Match, Outcome};
+use llm_cagematch::{Config, Event, Finish, LlmConfig, Match, Outcome};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ fn play(config: &Config, llms: &str, task: &str, skills: &[String], out: &Path) 
     Match {
         competitors: config.competitors.clone(),
         judge: config.judge.clone(),
-        llms: llms.to_owned(),
+        llms: LlmConfig::parse(llms.to_owned()).unwrap(),
         task: task.to_owned(),
         skills: skills.to_vec(),
         out: out.to_owned(),
@@ -33,13 +33,13 @@ fn runs_competitors_isolated_then_judges() {
         r#"
         [[competitors]]
         name = "alpha"
-        command = ["sh", "-c", "pwd > cwd.txt; printf '%s' \"$0\" > prompt.txt", "{prompt}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; pwd > cwd.txt; printf '%s' \"$0\" > prompt.txt", "{prompt}"]
         [[competitors]]
         name = "beta"
-        command = ["sh", "-c", "pwd > cwd.txt; exit 3", "{prompt}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; pwd > cwd.txt; exit 3", "{prompt}"]
         [judge]
         name = "judge"
-        command = ["sh", "-c", "ls; echo 'WINNER: entry-1'", "{prompt}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; ls; echo 'WINNER: entry-1'", "{prompt}"]
         "#,
     )
     .unwrap();
@@ -76,13 +76,13 @@ fn timed_out_competitor_is_stopped_and_its_partial_work_judged() {
         [[competitors]]
         name = "slow"
         timeout_secs = 1
-        command = ["sh", "-c", "echo draft > partial.txt; (sleep 2; touch late.txt) & sleep 30", "{prompt}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; echo draft > partial.txt; (sleep 2; touch late.txt) & sleep 30", "{prompt}"]
         [[competitors]]
         name = "fast"
-        command = ["sh", "-c", "(sleep 2; touch late.txt) & exit 0", "{prompt}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; (sleep 2; touch late.txt) & exit 0", "{prompt}"]
         [judge]
         name = "judge"
-        command = ["sh", "-c", "cat entry-1/partial.txt; echo 'WINNER: entry-1'", "{prompt}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; cat entry-1/partial.txt; echo 'WINNER: entry-1'", "{prompt}"]
         "#,
     )
     .unwrap();
@@ -121,7 +121,7 @@ fn timed_out_competitor_is_stopped_and_its_partial_work_judged() {
 
 #[test]
 fn competitors_run_in_parallel() {
-    let sleeper = r#"command = ["sh", "-c", "sleep 1", "{prompt}"]"#;
+    let sleeper = r#"command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; sleep 1", "{prompt}"]"#;
     let config = Config::parse(&format!(
         r#"
         [[competitors]]
@@ -135,7 +135,7 @@ fn competitors_run_in_parallel() {
         {sleeper}
         [judge]
         name = "judge"
-        command = ["sh", "-c", "echo 'WINNER: entry-3'", "{{prompt}}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; echo 'WINNER: entry-3'", "{{prompt}}"]
         "#
     ))
     .unwrap();
@@ -165,7 +165,11 @@ fn opencode_agents_get_llm_config_only_while_running() {
     let tmp = tempfile::tempdir().unwrap();
     let opencode = tmp.path().join("bin/opencode");
     fs::create_dir_all(opencode.parent().unwrap()).unwrap();
-    fs::write(&opencode, "#!/bin/sh\ncp opencode.json seen.json\n").unwrap();
+    fs::write(
+        &opencode,
+        "#!/bin/sh\ncase \"$1\" in *capital*) echo Paris; exit 0;; esac\ncp opencode.json seen.json\n",
+    )
+    .unwrap();
     fs::set_permissions(&opencode, fs::Permissions::from_mode(0o755)).unwrap();
     let config = Config::parse(&format!(
         r#"
@@ -174,10 +178,10 @@ fn opencode_agents_get_llm_config_only_while_running() {
         command = ["{oc}", "{{prompt}}"]
         [[competitors]]
         name = "other"
-        command = ["sh", "-c", "ls -A > seen.txt", "{{prompt}}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; ls -A > seen.txt", "{{prompt}}"]
         [judge]
         name = "judge"
-        command = ["sh", "-c", "echo 'WINNER: entry-1'", "{{prompt}}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; echo 'WINNER: entry-1'", "{{prompt}}"]
         "#,
         oc = opencode.display()
     ))
@@ -206,13 +210,13 @@ fn cancel_stops_agents_and_ends_match_with_events() {
         r#"
         [[competitors]]
         name = "a"
-        command = ["sh", "-c", "sleep 30", "{prompt}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; sleep 30", "{prompt}"]
         [[competitors]]
         name = "b"
-        command = ["sh", "-c", "sleep 30", "{prompt}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; sleep 30", "{prompt}"]
         [judge]
         name = "judge"
-        command = ["sh", "-c", "echo 'WINNER: entry-1'", "{prompt}"]
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; echo 'WINNER: entry-1'", "{prompt}"]
         "#,
     )
     .unwrap();
@@ -222,7 +226,7 @@ fn cancel_stops_agents_and_ends_match_with_events() {
     let game = Match {
         competitors: config.competitors.clone(),
         judge: config.judge.clone(),
-        llms: LLMS.to_owned(),
+        llms: LlmConfig::parse(LLMS.to_owned()).unwrap(),
         task: "task".to_owned(),
         skills: vec![],
         out: tmp.path().join("run"),
@@ -232,15 +236,22 @@ fn cancel_stops_agents_and_ends_match_with_events() {
 
     let start = Instant::now();
     let run = std::thread::spawn(move || game.run());
-    for _ in 0..2 {
-        assert!(matches!(rx.recv().unwrap(), Event::Started { .. }));
+    // Preflight events come first; cancel once both competitors are running.
+    let mut started = 0;
+    while started < 2 {
+        if matches!(rx.recv().unwrap(), Event::Started { .. }) {
+            started += 1;
+        }
     }
     cancel.store(true, Ordering::Relaxed);
     let err = run.join().unwrap().unwrap_err();
 
     assert!(err.to_string().contains("cancelled"), "{err:#}");
     assert!(start.elapsed() < Duration::from_secs(5));
-    let finished: Vec<Event> = rx.try_iter().collect();
+    let finished: Vec<Event> = rx
+        .try_iter()
+        .filter(|e| !matches!(e, Event::Checking { .. } | Event::Checked { .. }))
+        .collect();
     assert_eq!(finished.len(), 2, "no judge after cancel: {finished:?}");
     assert!(finished.iter().all(|e| matches!(
         e,
@@ -268,7 +279,7 @@ fn match_needs_two_competitors() {
     let game = Match {
         competitors: config.competitors.clone(),
         judge: config.judge.clone(),
-        llms: LLMS.to_owned(),
+        llms: LlmConfig::parse(LLMS.to_owned()).unwrap(),
         task: "task".to_owned(),
         skills: vec![],
         out: tmp.path().join("run"),
@@ -276,4 +287,88 @@ fn match_needs_two_competitors() {
         cancel: Arc::default(),
     };
     assert!(game.run().unwrap_err().to_string().contains("two"));
+}
+
+/// A match whose agents and judge come from `toml`, with LLM config `llms`.
+fn game(toml: &str, llms: &str, out: &Path) -> Match {
+    let config = Config::parse(toml).unwrap();
+    Match {
+        competitors: config.competitors,
+        judge: config.judge,
+        llms: LlmConfig::parse(llms.to_owned()).unwrap(),
+        task: "task".to_owned(),
+        skills: vec![],
+        out: out.to_owned(),
+        events: mpsc::channel().0,
+        cancel: Arc::default(),
+    }
+}
+
+#[test]
+fn preflight_failure_stops_the_match_before_any_competitor_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("run");
+    let toml = r#"
+        [[competitors]]
+        name = "good"
+        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; touch ran", "{prompt}"]
+        [[competitors]]
+        name = "wrong"
+        command = ["sh", "-c", "echo London", "{prompt}"]
+        [judge]
+        name = "broken-judge"
+        command = ["sh", "-c", "exit 1", "{prompt}"]
+    "#;
+
+    let err = game(toml, LLMS, &out).run().unwrap_err().to_string();
+
+    assert!(
+        err.contains("wrong: answer to the test prompt does not mention Paris"),
+        "{err}"
+    );
+    assert!(
+        err.contains("broken-judge: test prompt exited with an error"),
+        "{err}"
+    );
+    assert!(!err.contains("good:"), "{err}");
+    assert!(!out.join("arena/entry-1").exists(), "no competitor ran");
+    let log = fs::read_to_string(out.join("logs/check-entry-2.log")).unwrap();
+    assert!(
+        log.contains("London") && log.contains("check failed"),
+        "{log}"
+    );
+}
+
+#[test]
+fn preflight_tries_the_port_of_the_model_server() {
+    // The command names provider p, whose server URL points at a closed local port.
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let llms = format!(
+        r#"{{"providers": {{"p": {{"settings": {{"baseURL": "http://127.0.0.1:{closed}/v1"}}, "models": {{"x": {{}}}}}}}}}}"#
+    );
+    let toml = r#"
+        [[competitors]]
+        name = "served"
+        command = ["sh", "-c", "echo Paris", "--model", "p/x", "{prompt}"]
+        [[competitors]]
+        name = "unserved"
+        command = ["sh", "-c", "echo Paris", "{prompt}"]
+        [judge]
+        name = "judge"
+        command = ["sh", "-c", "echo Paris", "{prompt}"]
+    "#;
+    let tmp = tempfile::tempdir().unwrap();
+
+    let err = game(toml, &llms, &tmp.path().join("run"))
+        .run()
+        .unwrap_err()
+        .to_string();
+
+    assert_eq!(
+        err,
+        format!("preflight failed; served: port {closed} on 127.0.0.1 is not open")
+    );
 }

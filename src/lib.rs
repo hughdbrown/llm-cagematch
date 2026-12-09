@@ -10,11 +10,17 @@
 //! LLM servers are described in a separate JSON file in opencode's config
 //! format. Agents run with `opencode` get it as `opencode.json` in their
 //! working directory while they run.
+//!
+//! Before any match, every agent is checked: its server is pinged (if remote)
+//! and its port tried (if the server URL names one), then it must answer a
+//! test prompt. The match only starts when every check passes.
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::collections::HashSet;
-use std::fs::{self, File};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,6 +35,15 @@ pub const PROMPT_PLACEHOLDER: &str = "{prompt}";
 
 /// File name opencode reads as project config from its working directory.
 const OPENCODE_CONFIG_FILE: &str = "opencode.json";
+
+/// Preflight question every agent must answer, and the word the answer must contain.
+pub const CHECK_PROMPT: &str = "Tell me the capital of France. Answer in one word.";
+const CHECK_ANSWER: &str = "paris";
+/// Longest the judge may take to answer the preflight question. A competitor
+/// gets its own `timeout_secs`: a cold model load can take minutes.
+const JUDGE_CHECK_SECS: u64 = 300;
+/// Longest a ping or a port connection may take.
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A competing LLM agent.
 #[derive(Debug, Clone, Deserialize)]
@@ -150,6 +165,8 @@ pub struct LlmConfig {
     pub text: String,
     /// Every `provider/model` it defines.
     pub models: Vec<String>,
+    /// Server of each provider that has a `settings.baseURL`.
+    pub endpoints: HashMap<String, Endpoint>,
 }
 
 impl LlmConfig {
@@ -176,8 +193,103 @@ impl LlmConfig {
                     .map(move |model| format!("{provider}/{model}"))
             })
             .collect();
-        Ok(Self { text, models })
+        let endpoints = providers
+            .iter()
+            .filter_map(|(provider, p)| {
+                let url = p.pointer("/settings/baseURL")?.as_str()?;
+                Some((provider.clone(), Endpoint::parse(url)?))
+            })
+            .collect();
+        Ok(Self {
+            text,
+            models,
+            endpoints,
+        })
     }
+
+    /// The server behind an agent command's `--model provider/model`, if the
+    /// provider is defined here.
+    pub fn endpoint(&self, command: &[String]) -> Option<&Endpoint> {
+        let at = command.iter().position(|a| a == "--model" || a == "-m")?;
+        let (provider, _) = command.get(at + 1)?.split_once('/')?;
+        self.endpoints.get(provider)
+    }
+}
+
+/// Host and optional explicit port of an LLM server URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl Endpoint {
+    /// Parse `scheme://[user@]host[:port][/path]`; IPv6 hosts go in brackets.
+    pub fn parse(url: &str) -> Option<Self> {
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+        let (host, port) = match authority.strip_prefix('[') {
+            Some(v6) => {
+                let (host, after) = v6.split_once(']')?;
+                (host, after.strip_prefix(':'))
+            }
+            None => match authority.rsplit_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            },
+        };
+        let port = match port {
+            Some(p) => Some(p.parse().ok()?),
+            None => None,
+        };
+        (!host.is_empty()).then(|| Self {
+            host: host.to_owned(),
+            port,
+        })
+    }
+
+    /// Whether the server is on another machine.
+    pub fn is_remote(&self) -> bool {
+        !matches!(self.host.as_str(), "localhost" | "127.0.0.1" | "::1")
+    }
+}
+
+/// One ICMP echo to `host`, using the system `ping`.
+pub fn ping(host: &str, limit: Duration) -> Result<()> {
+    let mut child = Command::new("ping")
+        .args(["-c", "1", host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("running ping")?;
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().context("waiting for ping")? {
+            ensure!(status.success(), "ping {host}: no reply");
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("ping {host}: no reply within {}s", limit.as_secs());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether a TCP connection to `host:port` opens within `limit`.
+pub fn port_open(host: &str, port: u16, limit: Duration) -> Result<()> {
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .with_context(|| format!("resolving {host}"))?;
+    for addr in addrs {
+        if TcpStream::connect_timeout(&addr, limit).is_ok() {
+            return Ok(());
+        }
+    }
+    bail!("port {port} on {host} is not open")
 }
 
 /// How an agent's run ended.
@@ -196,6 +308,10 @@ pub enum Finish {
 /// Progress of a running match.
 #[derive(Debug)]
 pub enum Event {
+    /// Agent `index` (competitors, then the judge) is being checked; output goes to `log`.
+    Checking { index: usize, log: PathBuf },
+    /// Agent `index` finished its check; `error` says why it failed.
+    Checked { index: usize, error: Option<String> },
     /// Competitor `index` started; its output goes to `log`.
     Started { index: usize, log: PathBuf },
     /// Competitor `index` stopped.
@@ -271,8 +387,8 @@ pub fn parse_winner(verdict: &str) -> Option<&str> {
 pub struct Match {
     pub competitors: Vec<Competitor>,
     pub judge: Judge,
-    /// LLM config text, given to opencode agents.
-    pub llms: String,
+    /// LLM config: given to opencode agents, and used to find servers to check.
+    pub llms: LlmConfig,
     pub task: String,
     /// Skills competitors are told to use.
     pub skills: Vec<String>,
@@ -298,6 +414,7 @@ impl Match {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         fs::write(self.out.join("task.md"), &self.task).context("writing task.md")?;
+        self.preflight(&logs)?;
 
         let entries = thread::scope(|scope| {
             let (arena, logs) = (&arena, &logs);
@@ -345,6 +462,109 @@ impl Match {
             winner,
             verdict_path,
         })
+    }
+
+    /// Check every competitor and the judge in parallel; fail if any check fails.
+    fn preflight(&self, logs: &Path) -> Result<()> {
+        let agents: Vec<(&str, &[String], u64)> = self
+            .competitors
+            .iter()
+            .map(|c| (c.name.as_str(), c.command.as_slice(), c.timeout_secs))
+            .chain([(
+                self.judge.name.as_str(),
+                self.judge.command.as_slice(),
+                JUDGE_CHECK_SECS,
+            )])
+            .collect();
+        let failures: Vec<String> = thread::scope(|scope| {
+            let handles: Vec<_> = agents
+                .iter()
+                .enumerate()
+                .map(|(index, &(name, command, secs))| {
+                    scope.spawn(move || {
+                        let limit = Duration::from_secs(secs);
+                        self.check(index, name, command, limit, logs)
+                            .err()
+                            .map(|e| format!("{name}: {e:#}"))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().expect("check thread panicked"))
+                .collect()
+        });
+        ensure!(!self.cancel.load(Ordering::Relaxed), "match cancelled");
+        ensure!(
+            failures.is_empty(),
+            "preflight failed; {}",
+            failures.join("; ")
+        );
+        Ok(())
+    }
+
+    /// Check one agent: ping its server if remote, try its port if the URL names
+    /// one, then require a correct answer to the test prompt.
+    fn check(
+        &self,
+        index: usize,
+        name: &str,
+        command: &[String],
+        limit: Duration,
+        logs: &Path,
+    ) -> Result<()> {
+        let label = if index < self.competitors.len() {
+            format!("entry-{}", index + 1)
+        } else {
+            "judge".to_owned()
+        };
+        let log = logs.join(format!("check-{label}.log"));
+        let _ = self.events.send(Event::Checking {
+            index,
+            log: log.clone(),
+        });
+        let result = (|| -> Result<()> {
+            if let Some(server) = self.llms.endpoint(command) {
+                if server.is_remote() {
+                    ping(&server.host, NETWORK_TIMEOUT)?;
+                }
+                if let Some(port) = server.port {
+                    port_open(&server.host, port, NETWORK_TIMEOUT)?;
+                }
+            }
+            let work = tempfile::Builder::new()
+                .prefix("cagematch-check-")
+                .tempdir()
+                .context("creating check directory")?;
+            let finish =
+                self.run_agent(name, command, CHECK_PROMPT, work.path(), &log, Some(limit))?;
+            ensure!(
+                finish == Finish::Completed,
+                "test prompt {}",
+                match finish {
+                    Finish::TimedOut => format!("got no answer within {}s", limit.as_secs()),
+                    Finish::Cancelled => "was cancelled".to_owned(),
+                    _ => "exited with an error".to_owned(),
+                }
+            );
+            let answer = fs::read_to_string(&log).unwrap_or_default();
+            ensure!(
+                answer.to_lowercase().contains(CHECK_ANSWER),
+                "answer to the test prompt does not mention Paris"
+            );
+            Ok(())
+        })();
+        if let Err(e) = &result {
+            // The log is where the user looks; record why the check failed.
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log) {
+                let _ = writeln!(f, "\ncheck failed: {e:#}");
+            }
+        }
+        let _ = self.events.send(Event::Checked {
+            index,
+            error: result.as_ref().err().map(|e| format!("{e:#}")),
+        });
+        result
     }
 
     /// Run competitor `index` in a fresh work dir, then move that dir to `arena/entry-N`.
@@ -414,7 +634,8 @@ impl Match {
         let llm_config = (Path::new(&args[0]).file_name() == Some("opencode".as_ref()))
             .then(|| dir.join(OPENCODE_CONFIG_FILE));
         if let Some(path) = &llm_config {
-            fs::write(path, &self.llms).with_context(|| format!("writing {}", path.display()))?;
+            fs::write(path, &self.llms.text)
+                .with_context(|| format!("writing {}", path.display()))?;
         }
         let out = File::create(log).with_context(|| format!("creating log {}", log.display()))?;
         let err = out.try_clone().context("duplicating log handle")?;
@@ -533,6 +754,63 @@ mod tests {
             pool[2].command,
             ["opencode", "run", "--auto", "--model", "p/y", "{prompt}"]
         );
+    }
+
+    #[test]
+    fn parses_server_urls() {
+        let ep = |url| Endpoint::parse(url);
+        let e = |host: &str, port| {
+            Some(Endpoint {
+                host: host.to_owned(),
+                port,
+            })
+        };
+        assert_eq!(
+            ep("http://10.0.0.222:11434/v1"),
+            e("10.0.0.222", Some(11434))
+        );
+        assert_eq!(ep("https://api.example.com/v1"), e("api.example.com", None));
+        assert_eq!(ep("http://user:pw@host:8080"), e("host", Some(8080)));
+        assert_eq!(ep("http://[::1]:11434/v1"), e("::1", Some(11434)));
+        assert_eq!(ep("http://host:notaport/v1"), None);
+        assert_eq!(ep("http:///v1"), None);
+        assert!(!ep("http://localhost:1").unwrap().is_remote());
+        assert!(ep("http://studio.local:1").unwrap().is_remote());
+    }
+
+    #[test]
+    fn finds_the_server_behind_a_command() {
+        let llms = LlmConfig::parse(
+            r#"{"providers": {"p": {"settings": {"baseURL": "http://h:9/v1"}, "models": {"x": {}}},
+                              "q": {"models": {"y": {}}}}}"#
+                .to_owned(),
+        )
+        .unwrap();
+        let cmd = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let server = llms.endpoint(&cmd(&["opencode", "run", "--model", "p/x", "{prompt}"]));
+        assert_eq!(
+            server.map(|s| (s.host.as_str(), s.port)),
+            Some(("h", Some(9)))
+        );
+        assert!(
+            llms.endpoint(&cmd(&["opencode", "-m", "q/y", "{prompt}"]))
+                .is_none()
+        );
+        assert!(
+            llms.endpoint(&cmd(&["claude", "--model", "opus", "{prompt}"]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn network_checks_report_open_and_closed_ports() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap().port();
+        port_open("127.0.0.1", open, NETWORK_TIMEOUT).unwrap();
+        drop(listener);
+        let err = port_open("127.0.0.1", open, NETWORK_TIMEOUT).unwrap_err();
+        assert!(err.to_string().contains("not open"), "{err:#}");
+        ping("127.0.0.1", NETWORK_TIMEOUT).unwrap();
     }
 
     #[test]

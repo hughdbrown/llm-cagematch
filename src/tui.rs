@@ -2,7 +2,7 @@
 //! accordion of models with a full-output overlay.
 
 use anyhow::Result;
-use llm_cagematch::{Competitor, Event as MatchEvent, Finish, Judge, Match, Outcome};
+use llm_cagematch::{Competitor, Event as MatchEvent, Finish, Judge, LlmConfig, Match, Outcome};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -27,6 +27,15 @@ enum Focus {
     Prompt,
 }
 
+/// Where a row's preflight check stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    NotYet,
+    Checking,
+    Passed,
+    Failed,
+}
+
 /// One accordion row: a competitor, or the judge as the last row.
 struct Row {
     name: String,
@@ -35,6 +44,7 @@ struct Row {
     log: Option<PathBuf>,
     started: Option<Instant>,
     ended: Option<(Finish, Duration)>,
+    check: Check,
     expanded: bool,
 }
 
@@ -63,7 +73,7 @@ pub struct App {
     focus: Focus,
     prompt: TextArea<'static>,
     judge: Judge,
-    llms: String,
+    llms: LlmConfig,
     ui_skills: Vec<String>,
     use_ui_skills: bool,
     out: Option<PathBuf>,
@@ -76,7 +86,7 @@ impl App {
     pub fn new(
         pool: Vec<Competitor>,
         judge: Judge,
-        llms: String,
+        llms: LlmConfig,
         ui_skills: Vec<String>,
         use_ui_skills: bool,
         prompt: &str,
@@ -316,6 +326,7 @@ impl Row {
             log: None,
             started: None,
             ended: None,
+            check: Check::NotYet,
             expanded: false,
         }
     }
@@ -333,7 +344,12 @@ impl Row {
                 Some(limit) => format!("running {}s / {limit}s", secs(start.elapsed())).yellow(),
                 None => format!("judging {}s", secs(start.elapsed())).yellow(),
             },
-            (None, None) => "waiting".dark_gray(),
+            (None, None) => match self.check {
+                Check::NotYet => "waiting".dark_gray(),
+                Check::Checking => "checking…".yellow(),
+                Check::Passed => "ready".green(),
+                Check::Failed => "check failed".red(),
+            },
         }
     }
 
@@ -398,6 +414,17 @@ impl Run {
         let judge = self.rows.len() - 1;
         for event in self.events.try_iter() {
             match event {
+                MatchEvent::Checking { index, log } => {
+                    self.rows[index].log = Some(log);
+                    self.rows[index].check = Check::Checking;
+                }
+                MatchEvent::Checked { index, error } => {
+                    self.rows[index].check = if error.is_none() {
+                        Check::Passed
+                    } else {
+                        Check::Failed
+                    };
+                }
                 MatchEvent::Started { index, log } => {
                     self.rows[index].log = Some(log);
                     self.rows[index].started = Some(Instant::now());
@@ -617,10 +644,18 @@ mod tests {
             .join("\n")
     }
 
+    /// Stand-in agents answer the preflight question, then run `script` for the match.
+    const ANSWER: &str = "case \"$0\" in *capital*) echo Paris; exit 0;; esac; ";
+
     fn sh(name: &str, script: &str) -> Competitor {
         Competitor {
             name: name.to_owned(),
-            command: vec!["sh".into(), "-c".into(), script.into(), "{prompt}".into()],
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                format!("{ANSWER}{script}"),
+                "{prompt}".into(),
+            ],
             timeout_secs: 60,
         }
     }
@@ -631,14 +666,14 @@ mod tests {
             command: vec![
                 "sh".into(),
                 "-c".into(),
-                judge_script.into(),
+                format!("{ANSWER}{judge_script}"),
                 "{prompt}".into(),
             ],
         };
         App::new(
             pool,
             judge,
-            "{}".into(),
+            LlmConfig::parse(r#"{"providers": {}}"#.to_owned()).unwrap(),
             vec!["hallmark".into()],
             false,
             "do it",
@@ -756,6 +791,48 @@ mod tests {
     }
 
     #[test]
+    fn failed_preflight_shows_on_its_row_and_stops_the_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wrong = Competitor {
+            name: "wrong".to_owned(),
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo London".into(),
+                "{prompt}".into(),
+            ],
+            timeout_secs: 60,
+        };
+        let mut app = app(
+            vec![sh("right", "echo should-not-run > ran.txt"), wrong],
+            "true",
+            tmp.path().join("run"),
+        );
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        ctrl(&mut app, 'r');
+        wait_done(&mut app);
+
+        let s = screen(&app);
+        assert!(
+            s.contains("preflight failed; wrong: answer to the test prompt"),
+            "{s}"
+        );
+        assert!(s.contains("ready") && s.contains("check failed"), "{s}");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(
+            screen(&app).contains("London"),
+            "the failed check's output is shown"
+        );
+        assert!(
+            !tmp.path().join("run/arena/entry-1").exists(),
+            "no competitor ran"
+        );
+    }
+
+    #[test]
     fn quitting_a_running_match_stops_its_models() {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = app(
@@ -767,9 +844,12 @@ mod tests {
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Char(' '));
         ctrl(&mut app, 'r');
-        thread::sleep(Duration::from_millis(300));
-        app.tick();
-        assert!(screen(&app).contains("running 0s / 60s"));
+        let start = Instant::now();
+        while !screen(&app).contains("running 0s / 60s") {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", screen(&app));
+            app.tick();
+            thread::sleep(Duration::from_millis(20));
+        }
 
         let start = Instant::now();
         press(&mut app, KeyCode::Char('q'));

@@ -40,7 +40,7 @@ fn main() -> Result<()> {
     let mut app = tui::App::new(
         config.pool(&llms),
         config.judge,
-        llms.text,
+        llms,
         config.ui_skills,
         cli.ui,
         &prompt,
