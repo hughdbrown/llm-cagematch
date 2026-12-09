@@ -17,6 +17,13 @@ lint:
 fmt:
     cargo fmt
 
+# cagematch.toml is git-ignored; fall back to the example until you make one.
+config := if path_exists("cagematch.toml") == "true" { "cagematch.toml" } else { "cagematch.example.toml" }
+
+# Run the TUI, e.g. `just run task.md --ui`
+run *args:
+    cargo run -- --config {{config}} {{args}}
+
 # Build an optimized binary at target/release/llm-cagematch
 build:
     cargo build --release
