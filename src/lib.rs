@@ -320,6 +320,18 @@ pub enum Event {
     Judging { log: PathBuf },
 }
 
+impl Finish {
+    /// How the run ended, in words.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Finish::Completed => "completed",
+            Finish::Failed => "failed",
+            Finish::TimedOut => "timed out",
+            Finish::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// One competitor's entry. Every entry is judged, however its run ended.
 #[derive(Debug)]
 pub struct Entry {
@@ -335,6 +347,90 @@ pub struct Outcome {
     /// Name of the competitor the judge picked, if its verdict named one.
     pub winner: Option<String>,
     pub verdict_path: PathBuf,
+}
+
+/// A file-name-safe version of `text`: runs of other characters become `-`.
+pub fn slug(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches(['-', '.']);
+    if out.is_empty() {
+        "match".to_owned()
+    } else {
+        out.to_owned()
+    }
+}
+
+/// Copy a finished match in `out` to `dest`: one folder per entry, named after
+/// its model, plus task.md, verdict.md (if the judge wrote one) and results.md,
+/// which maps the verdict's entry labels to models. `dest` must be new or empty.
+pub fn export(
+    out: &Path,
+    task: &str,
+    entries: &[Entry],
+    winner: Option<&str>,
+    dest: &Path,
+) -> Result<()> {
+    ensure!(
+        !dest.exists() || fs::read_dir(dest)?.next().is_none(),
+        "{} already exists and is not empty",
+        dest.display()
+    );
+    fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
+    let mut rows = String::new();
+    let mut used = HashSet::new();
+    for e in entries {
+        let mut folder = slug(&e.name);
+        if !used.insert(folder.clone()) {
+            folder = format!("{folder}-{}", e.label);
+            used.insert(folder.clone());
+        }
+        copy_dir(&out.join("arena").join(&e.label), &dest.join(&folder))?;
+        rows.push_str(&format!(
+            "| {} | {} | {folder}/ | {} |\n",
+            e.label,
+            e.name,
+            e.finish.as_str()
+        ));
+    }
+    fs::write(dest.join("task.md"), task).context("writing task.md")?;
+    let verdict = out.join("verdict.md");
+    if verdict.exists() {
+        fs::copy(&verdict, dest.join("verdict.md")).context("copying verdict.md")?;
+    }
+    let title = task
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("Match");
+    let results = format!(
+        "# {title}\n\nWinner: {}\n\n| Entry | Model | Folder | Run |\n|---|---|---|---|\n{rows}",
+        winner.unwrap_or("none named")
+    );
+    fs::write(dest.join("results.md"), results).context("writing results.md")?;
+    Ok(())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    for item in fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let item = item?;
+        let (kind, dst) = (item.file_type()?, to.join(item.file_name()));
+        if kind.is_dir() {
+            copy_dir(&item.path(), &dst)?;
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(item.path())?, &dst)
+                .with_context(|| format!("linking {}", dst.display()))?;
+        } else {
+            fs::copy(item.path(), &dst).with_context(|| format!("copying to {}", dst.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Text sent to every competitor.
@@ -811,6 +907,72 @@ mod tests {
         let err = port_open("127.0.0.1", open, NETWORK_TIMEOUT).unwrap_err();
         assert!(err.to_string().contains("not open"), "{err:#}");
         ping("127.0.0.1", NETWORK_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn slugs_are_file_name_safe() {
+        assert_eq!(
+            slug("ollama-studio/qwen4:35b-a3b"),
+            "ollama-studio-qwen4-35b-a3b"
+        );
+        assert_eq!(
+            slug("Write primes.py that prints!"),
+            "Write-primes.py-that-prints"
+        );
+        assert_eq!(slug("  ../  "), "match");
+    }
+
+    #[test]
+    fn export_copies_entries_by_model_with_a_results_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("run");
+        for label in ["entry-1", "entry-2"] {
+            fs::create_dir_all(out.join("arena").join(label).join("src")).unwrap();
+            fs::write(out.join("arena").join(label).join("src/main.py"), label).unwrap();
+        }
+        fs::write(out.join("verdict.md"), "WINNER: entry-2").unwrap();
+        let entries = [
+            Entry {
+                label: "entry-1".into(),
+                name: "p/a:1".into(),
+                finish: Finish::TimedOut,
+            },
+            Entry {
+                label: "entry-2".into(),
+                name: "claude".into(),
+                finish: Finish::Completed,
+            },
+        ];
+        let dest = tmp.path().join("results/primes");
+
+        export(&out, "Write primes\nmore", &entries, Some("claude"), &dest).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dest.join("p-a-1/src/main.py")).unwrap(),
+            "entry-1"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("claude/src/main.py")).unwrap(),
+            "entry-2"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("verdict.md")).unwrap(),
+            "WINNER: entry-2"
+        );
+        let results = fs::read_to_string(dest.join("results.md")).unwrap();
+        assert!(
+            results.starts_with("# Write primes\n\nWinner: claude"),
+            "{results}"
+        );
+        assert!(
+            results.contains("| entry-1 | p/a:1 | p-a-1/ | timed out |"),
+            "{results}"
+        );
+        let again = export(&out, "t", &entries, None, &dest).unwrap_err();
+        assert!(
+            again.to_string().contains("not empty"),
+            "never overwrites: {again:#}"
+        );
     }
 
     #[test]

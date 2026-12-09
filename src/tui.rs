@@ -2,16 +2,18 @@
 //! accordion of models with a full-output overlay.
 
 use anyhow::Result;
-use llm_cagematch::{Competitor, Event as MatchEvent, Finish, Judge, LlmConfig, Match, Outcome};
+use llm_cagematch::{
+    Competitor, Entry, Event as MatchEvent, Finish, Judge, LlmConfig, Match, Outcome, export, slug,
+};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
-use ratatui_textarea::TextArea;
+use ratatui_textarea::{CursorMove, TextArea};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -63,6 +65,7 @@ struct Overlay {
 
 /// A started match.
 struct Run {
+    task: String,
     out: PathBuf,
     rows: Vec<Row>,
     events: Receiver<MatchEvent>,
@@ -71,6 +74,10 @@ struct Run {
     result: Option<Result<Outcome, String>>,
     cursor: usize,
     overlay: Option<Overlay>,
+    /// The "save results to" path being edited, after `s`.
+    save: Option<TextArea<'static>>,
+    /// Outcome of the last save, shown in the footer until the next key.
+    notice: Option<Result<String, String>>,
 }
 
 pub struct App {
@@ -216,6 +223,7 @@ impl App {
             cancel: cancel.clone(),
         };
         self.run = Some(Run {
+            task: game.task.clone(),
             out,
             rows,
             events: rx,
@@ -224,6 +232,8 @@ impl App {
             result: None,
             cursor: 0,
             overlay: None,
+            save: None,
+            notice: None,
         });
         Ok(())
     }
@@ -383,6 +393,25 @@ impl Row {
 impl Run {
     /// Handle a key; returns true to quit.
     fn key(&mut self, key: KeyEvent) -> bool {
+        if let Some(input) = &mut self.save {
+            match key.code {
+                KeyCode::Esc => self.save = None,
+                KeyCode::Enter => {
+                    let dest = PathBuf::from(input.lines().concat().trim());
+                    self.save = None;
+                    self.notice = Some(self.save_to(&dest));
+                }
+                _ => {
+                    input.input(key);
+                }
+            }
+            return false;
+        }
+        self.notice = None;
+        if key.code == KeyCode::Char('s') && self.overlay.is_none() {
+            self.open_save();
+            return false;
+        }
         if let Some(overlay) = &mut self.overlay {
             let top = Overlay {
                 scroll: 0,
@@ -428,6 +457,73 @@ impl Run {
             _ => {}
         }
         false
+    }
+
+    /// Start editing where to save, defaulting to a new folder under results/.
+    fn open_save(&mut self) {
+        if self.result.is_none() {
+            self.notice = Some(Err("wait for the match to finish, then press s".to_owned()));
+            return;
+        }
+        let title = self
+            .task
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("match");
+        let base = format!(
+            "results/{}",
+            slug(&title.to_lowercase())
+                .chars()
+                .take(48)
+                .collect::<String>()
+        );
+        let free = |p: &str| !Path::new(p).exists();
+        let dest = (1..)
+            .map(|n| {
+                if n == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}-{n}")
+                }
+            })
+            .find(|p| free(p))
+            .unwrap_or(base);
+        let mut input = TextArea::new(vec![dest]);
+        input.move_cursor(CursorMove::End);
+        input.set_cursor_line_style(Style::default());
+        input.set_block(focus_block(
+            " Save results to (Enter save · Esc cancel) ".to_owned(),
+            true,
+        ));
+        self.save = Some(input);
+    }
+
+    /// Copy every competitor that ran into `dest`, named by model.
+    fn save_to(&self, dest: &Path) -> Result<String, String> {
+        let competitors = &self.rows[..self.rows.len() - 1];
+        let entries: Vec<Entry> = competitors
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.started.is_some())
+            .map(|(i, row)| Entry {
+                label: format!("entry-{}", i + 1),
+                name: row.name.clone(),
+                finish: row.ended.map_or(Finish::Failed, |(finish, _)| finish),
+            })
+            .collect();
+        if entries.is_empty() {
+            return Err("nothing to save: no model ran".to_owned());
+        }
+        if dest.as_os_str().is_empty() {
+            return Err("no folder given".to_owned());
+        }
+        let winner = match &self.result {
+            Some(Ok(outcome)) => outcome.winner.as_deref(),
+            _ => None,
+        };
+        export(&self.out, &self.task, &entries, winner, dest)
+            .map(|()| format!("Saved {} entries to {}", entries.len(), dest.display()))
+            .map_err(|e| format!("{e:#}"))
     }
 
     fn tick(&mut self) {
@@ -531,13 +627,29 @@ impl Run {
 
         let keys = if self.overlay.is_some() {
             "↑↓ line  ←→ or b/Space page  ⇧↑ top  ⇧↓ end (follow)  Esc close"
+        } else if self.result.is_some() {
+            "↑↓ move  ⇧↑⇧↓ first/last  ←→ fold  Space toggle  a all  Enter output  s save  q quit"
         } else {
             "↑↓ move  ⇧↑⇧↓ first/last  ←→ fold  Space toggle  a all  Enter full output  q quit"
         };
-        frame.render_widget(Paragraph::new(keys).dim(), help);
+        let footer = match &self.notice {
+            Some(Ok(msg)) => Paragraph::new(msg.clone().green()),
+            Some(Err(msg)) => Paragraph::new(msg.clone().red()),
+            None => Paragraph::new(keys).dim(),
+        };
+        frame.render_widget(footer, help);
 
         if let Some(overlay) = &self.overlay {
             self.render_overlay(frame, overlay, body);
+        }
+        if let Some(input) = &self.save {
+            let area = Rect {
+                y: help.y.saturating_sub(3),
+                height: 3,
+                ..help
+            };
+            frame.render_widget(Clear, area);
+            frame.render_widget(input, area);
         }
     }
 
@@ -899,6 +1011,67 @@ mod tests {
         shift(&mut app, KeyCode::Down);
         assert!(pos(&app).1, "Shift+Down returns to following the end");
         assert!(screen(&app).contains("300"));
+    }
+
+    #[test]
+    fn s_saves_the_results_into_a_folder_named_by_the_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app(
+            vec![
+                sh("p/alpha:1", "echo alpha > out.txt"),
+                sh("beta", "echo beta > out.txt"),
+            ],
+            "echo 'WINNER: entry-2'",
+            tmp.path().join("run"),
+        );
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        ctrl(&mut app, 'r');
+        wait_done(&mut app);
+
+        press(&mut app, KeyCode::Char('s'));
+        let s = screen(&app);
+        assert!(
+            s.contains("Save results to") && s.contains("results/do-it"),
+            "{s}"
+        );
+        ctrl(&mut app, 'j'); // delete to line start, then type our own folder
+        let dest = tmp.path().join("saved");
+        for c in dest.to_str().unwrap().chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        assert!(
+            screen(&app).contains("Saved 2 entries to"),
+            "{}",
+            screen(&app)
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("p-alpha-1/out.txt")).unwrap(),
+            "alpha\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("beta/out.txt")).unwrap(),
+            "beta\n"
+        );
+        let results = fs::read_to_string(dest.join("results.md")).unwrap();
+        assert!(results.contains("Winner: beta"), "{results}");
+
+        // Saving again to the same folder is refused, not overwritten.
+        press(&mut app, KeyCode::Char('s'));
+        ctrl(&mut app, 'j');
+        for c in dest.to_str().unwrap().chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&app).contains("already exists and is not empty"));
+        press(&mut app, KeyCode::Down);
+        assert!(
+            !screen(&app).contains("already exists"),
+            "the notice clears on the next key"
+        );
     }
 
     #[test]
