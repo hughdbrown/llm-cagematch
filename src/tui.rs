@@ -20,6 +20,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Output lines shown under an expanded model.
 const TAIL_LINES: usize = 8;
+/// Lines one page step scrolls the full-output overlay.
+const PAGE: isize = 20;
+
+/// Shift+↑ / Shift+↓: Mac keyboards have no Home/End without fn.
+fn shifted(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::SHIFT)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -137,16 +144,21 @@ impl App {
             };
             return;
         }
+        let last = self.pool.len().saturating_sub(1);
         match (self.focus, key.code) {
             (Focus::Prompt, KeyCode::Esc) => self.focus = Focus::Models,
             (Focus::Prompt, _) => {
                 self.prompt.input(key);
             }
             (_, KeyCode::Char('q')) => self.quit = true,
-            (_, KeyCode::Up | KeyCode::Char('k')) => self.cursor = self.cursor.saturating_sub(1),
-            (_, KeyCode::Down | KeyCode::Char('j')) => {
-                self.cursor = (self.cursor + 1).min(self.pool.len().saturating_sub(1));
+            (_, KeyCode::Up | KeyCode::Home) if shifted(&key) || key.code == KeyCode::Home => {
+                self.cursor = 0
             }
+            (_, KeyCode::Down | KeyCode::End) if shifted(&key) || key.code == KeyCode::End => {
+                self.cursor = last
+            }
+            (_, KeyCode::Up | KeyCode::Char('k')) => self.cursor = self.cursor.saturating_sub(1),
+            (_, KeyCode::Down | KeyCode::Char('j')) => self.cursor = (self.cursor + 1).min(last),
             (_, KeyCode::Char(' ')) => {
                 if let Some(p) = self.picked.get_mut(self.cursor) {
                     *p = !*p;
@@ -302,8 +314,12 @@ impl App {
         ]);
         frame.render_widget(Paragraph::new(info_line), info);
         let keys = match self.focus {
-            Focus::Models => "Space pick  ↑↓ move  u UI skills  Tab prompt  Ctrl+R run  q quit",
-            Focus::Prompt => "Edit the prompt  Esc/Tab models  Ctrl+R run  Ctrl+C quit",
+            Focus::Models => {
+                "Space pick  ↑↓ move  ⇧↑⇧↓ top/bottom  u UI skills  Tab prompt  Ctrl+R run  q quit"
+            }
+            Focus::Prompt => {
+                "Edit the prompt  Ctrl+A/E line start/end  Esc/Tab models  Ctrl+R run  Ctrl+C quit"
+            }
         };
         frame.render_widget(Paragraph::new(keys).dim(), help);
     }
@@ -368,26 +384,30 @@ impl Run {
     /// Handle a key; returns true to quit.
     fn key(&mut self, key: KeyEvent) -> bool {
         if let Some(overlay) = &mut self.overlay {
+            let top = Overlay {
+                scroll: 0,
+                follow: false,
+            };
             match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.overlay = None,
+                KeyCode::Up if shifted(&key) => *overlay = top,
+                KeyCode::Down if shifted(&key) => overlay.follow = true,
                 KeyCode::Up | KeyCode::Char('k') => overlay.scroll_by(-1),
                 KeyCode::Down | KeyCode::Char('j') => overlay.scroll_by(1),
-                KeyCode::PageUp => overlay.scroll_by(-20),
-                KeyCode::PageDown => overlay.scroll_by(20),
-                KeyCode::Home | KeyCode::Char('g') => {
-                    *overlay = Overlay {
-                        scroll: 0,
-                        follow: false,
-                    }
-                }
+                KeyCode::Left | KeyCode::PageUp | KeyCode::Char('b') => overlay.scroll_by(-PAGE),
+                KeyCode::Right | KeyCode::PageDown | KeyCode::Char(' ') => overlay.scroll_by(PAGE),
+                KeyCode::Home | KeyCode::Char('g') => *overlay = top,
                 KeyCode::End | KeyCode::Char('G') => overlay.follow = true,
                 _ => {}
             }
             return false;
         }
+        let last = self.rows.len() - 1;
         let row = &mut self.rows[self.cursor];
         match key.code {
             KeyCode::Char('q') => return true,
+            KeyCode::Up if shifted(&key) => self.cursor = 0,
+            KeyCode::Down if shifted(&key) => self.cursor = last,
             KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
                 self.cursor = (self.cursor + 1).min(self.rows.len() - 1);
@@ -510,9 +530,9 @@ impl Run {
         );
 
         let keys = if self.overlay.is_some() {
-            "↑↓ PgUp PgDn scroll  Home/End top/follow  Esc close"
+            "↑↓ line  ←→ or b/Space page  ⇧↑ top  ⇧↓ end (follow)  Esc close"
         } else {
-            "↑↓ move  Space expand  a all  Enter full output  q quit (stops running models)"
+            "↑↓ move  ⇧↑⇧↓ first/last  ←→ fold  Space toggle  a all  Enter full output  q quit"
         };
         frame.render_widget(Paragraph::new(keys).dim(), help);
 
@@ -830,6 +850,55 @@ mod tests {
             !tmp.path().join("run/arena/entry-1").exists(),
             "no competitor ran"
         );
+    }
+
+    #[test]
+    fn arrow_keys_reach_every_scroll_position_without_home_end_or_page_keys() {
+        let shift = |app: &mut App, code| app.key(KeyEvent::new(code, KeyModifiers::SHIFT));
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app(
+            vec![sh("a", "seq 1 300"), sh("b", "true"), sh("c", "true")],
+            "echo 'WINNER: entry-1'",
+            tmp.path().join("run"),
+        );
+        shift(&mut app, KeyCode::Down);
+        assert_eq!(app.cursor, 2, "Shift+Down jumps to the last model");
+        shift(&mut app, KeyCode::Up);
+        assert_eq!(app.cursor, 0, "Shift+Up jumps to the first model");
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        ctrl(&mut app, 'r');
+        wait_done(&mut app);
+
+        shift(&mut app, KeyCode::Down);
+        assert_eq!(
+            app.run.as_ref().unwrap().cursor,
+            2,
+            "Shift+Down jumps to the judge row"
+        );
+        shift(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        let pos = |app: &App| {
+            let o = app.run.as_ref().unwrap().overlay.as_ref().unwrap();
+            (o.scroll, o.follow)
+        };
+        assert!(pos(&app).1, "the overlay opens following the end");
+        shift(&mut app, KeyCode::Up);
+        assert_eq!(pos(&app), (0, false), "Shift+Up goes to the top");
+        assert!(screen(&app).contains("│1 "), "{}", screen(&app));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(pos(&app), (20, false), "→ pages down");
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(pos(&app), (40, false), "Space pages down");
+        press(&mut app, KeyCode::Char('b'));
+        press(&mut app, KeyCode::Left);
+        assert_eq!(pos(&app), (0, false), "b and ← page up");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(pos(&app), (1, false));
+        shift(&mut app, KeyCode::Down);
+        assert!(pos(&app).1, "Shift+Down returns to following the end");
+        assert!(screen(&app).contains("300"));
     }
 
     #[test]
