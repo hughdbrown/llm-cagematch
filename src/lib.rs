@@ -6,6 +6,10 @@
 //! finished, failed or cut off at the limit, is moved into `<out>/arena/entry-N`
 //! and judged as it stands. The judge runs inside `<out>/arena` with no time
 //! limit and only sees anonymous entry labels, never model names.
+//!
+//! LLM servers are described in a separate JSON file in opencode's config
+//! format. Agents run with `opencode` get it as `opencode.json` in their
+//! working directory while they run.
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -19,6 +23,23 @@ use std::time::{Duration, Instant};
 
 /// Placeholder in a command's arguments that is replaced by the prompt text.
 pub const PROMPT_PLACEHOLDER: &str = "{prompt}";
+
+/// File name opencode reads as project config from its working directory.
+const OPENCODE_CONFIG_FILE: &str = "opencode.json";
+
+/// Read the LLM server config: an opencode config file in JSON.
+pub fn load_llm_config(path: &Path) -> Result<String> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading LLM config {}", path.display()))?;
+    let json: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("LLM config {} is not valid JSON", path.display()))?;
+    ensure!(
+        json.get("providers").is_some_and(|p| p.is_object()),
+        "LLM config {} has no \"providers\" object",
+        path.display()
+    );
+    Ok(text)
+}
 
 /// A competing LLM agent.
 #[derive(Debug, Deserialize)]
@@ -180,6 +201,7 @@ pub fn parse_winner(verdict: &str) -> Option<&str> {
 
 /// Run `command` in `dir`, sending stdout and stderr to `log`. Stops at `limit`,
 /// if given. Whatever the agent left running in its process group is killed.
+/// An `opencode` agent gets `llms` as its project config for the run.
 fn run_agent(
     name: &str,
     command: &[String],
@@ -187,7 +209,13 @@ fn run_agent(
     dir: &Path,
     log: &Path,
     limit: Option<Duration>,
+    llms: &str,
 ) -> Result<Finish> {
+    let llm_config = (Path::new(&command[0]).file_name() == Some("opencode".as_ref()))
+        .then(|| dir.join(OPENCODE_CONFIG_FILE));
+    if let Some(path) = &llm_config {
+        fs::write(path, llms).with_context(|| format!("writing {}", path.display()))?;
+    }
     let args: Vec<String> = command
         .iter()
         .map(|a| a.replace(PROMPT_PLACEHOLDER, prompt))
@@ -225,6 +253,10 @@ fn run_agent(
     if finish == Finish::TimedOut {
         child.wait().context("reaping timed-out agent")?;
     }
+    if let Some(path) = &llm_config {
+        // Not part of the entry; a missing file just means the agent deleted it.
+        let _ = fs::remove_file(path);
+    }
     Ok(finish)
 }
 
@@ -234,6 +266,7 @@ fn compete(
     label: String,
     task: &str,
     skills: &[String],
+    llms: &str,
     arena: &Path,
     logs: &Path,
 ) -> Result<Entry> {
@@ -252,6 +285,7 @@ fn compete(
         work.path(),
         &log,
         Some(limit),
+        llms,
     )
     .unwrap_or_else(|e| {
         eprintln!("[{label}] {}: {e:#}", agent.name);
@@ -276,7 +310,13 @@ fn compete(
 }
 
 /// Run all competitors in parallel, then the judge. All output goes under `out`.
-pub fn run_match(config: &Config, task: &str, skills: &[String], out: &Path) -> Result<Outcome> {
+pub fn run_match(
+    config: &Config,
+    llms: &str,
+    task: &str,
+    skills: &[String],
+    out: &Path,
+) -> Result<Outcome> {
     let arena = out.join("arena");
     let logs = out.join("logs");
     for dir in [&arena, &logs] {
@@ -293,7 +333,7 @@ pub fn run_match(config: &Config, task: &str, skills: &[String], out: &Path) -> 
                 let label = format!("entry-{}", i + 1);
                 eprintln!("[{label}] starting {}", agent.name);
                 let (arena, logs) = (&arena, &logs);
-                scope.spawn(move || compete(agent, label, task, skills, arena, logs))
+                scope.spawn(move || compete(agent, label, task, skills, llms, arena, logs))
             })
             .collect();
         handles
@@ -312,6 +352,7 @@ pub fn run_match(config: &Config, task: &str, skills: &[String], out: &Path) -> 
         &arena,
         &verdict_path,
         None,
+        llms,
     )?;
     if judged != Finish::Completed {
         bail!(
@@ -361,6 +402,31 @@ mod tests {
     #[test]
     fn example_config_is_valid() {
         Config::parse(include_str!("../cagematch.example.toml")).unwrap();
+    }
+
+    #[test]
+    fn default_llm_config_is_valid() {
+        load_llm_config(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/llms.json"))).unwrap();
+    }
+
+    #[test]
+    fn rejects_llm_config_without_providers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("llms.json");
+        fs::write(&path, r#"{"provider": {}}"#).unwrap();
+        assert!(
+            load_llm_config(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("providers")
+        );
+        fs::write(&path, "{").unwrap();
+        assert!(
+            load_llm_config(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("JSON")
+        );
     }
 
     #[test]

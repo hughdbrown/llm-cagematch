@@ -17,8 +17,9 @@ name = "codex"
 command = ["codex", "exec", "--full-auto", "{prompt}"]
 
 [[competitors]]
-name = "qwen-local"
-command = ["opencode", "run", "--auto", "--model", "ollama/qwen3-coder", "{prompt}"]
+name = "qwen4-studio"
+# Models come from the LLM config (llms.json, or --llms FILE).
+command = ["opencode", "run", "--auto", "--model", "ollama-studio/qwen4:35b-a3b", "{prompt}"]
 
 # The judge runs inside the arena directory holding entry-1..N.
 [judge]

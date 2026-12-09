@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use llm_cagematch::{Config, Finish, run_match};
+use llm_cagematch::{Config, Finish, load_llm_config, run_match};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +14,9 @@ struct Cli {
     /// Config file listing competitors and the judge.
     #[arg(short, long, default_value = "cagematch.toml")]
     config: PathBuf,
+    /// LLM server config: an opencode config file in JSON.
+    #[arg(short, long, default_value = "llms.json")]
+    llms: PathBuf,
     /// Output directory [default: cagematch-runs/<unix-time>].
     #[arg(short, long)]
     out: Option<PathBuf>,
@@ -25,6 +28,7 @@ struct Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
+    let llms = load_llm_config(&cli.llms)?;
     let task = fs::read_to_string(&cli.prompt_file)
         .with_context(|| format!("reading prompt {}", cli.prompt_file.display()))?;
     anyhow::ensure!(!task.trim().is_empty(), "prompt file is empty");
@@ -46,7 +50,7 @@ fn main() -> Result<()> {
         &[]
     };
 
-    let outcome = run_match(&config, &task, skills, &out)?;
+    let outcome = run_match(&config, &llms, &task, skills, &out)?;
 
     for e in &outcome.entries {
         let status = match e.finish {

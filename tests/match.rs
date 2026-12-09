@@ -4,6 +4,8 @@ use llm_cagematch::{Config, Finish, run_match};
 use std::fs;
 use std::time::{Duration, Instant};
 
+const LLMS: &str = r#"{"providers": {}}"#;
+
 #[test]
 fn runs_competitors_isolated_then_judges() {
     // Competitors record their cwd and prompt; the judge lists the arena.
@@ -24,7 +26,7 @@ fn runs_competitors_isolated_then_judges() {
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("run");
 
-    let outcome = run_match(&config, "build a thing", &["hallmark".into()], &out).unwrap();
+    let outcome = run_match(&config, LLMS, "build a thing", &["hallmark".into()], &out).unwrap();
 
     assert_eq!(outcome.winner.as_deref(), Some("alpha"));
     assert_eq!(outcome.entries[0].finish, Finish::Completed);
@@ -68,7 +70,7 @@ fn timed_out_competitor_is_stopped_and_its_partial_work_judged() {
     let out = tmp.path().join("run");
 
     let start = Instant::now();
-    let outcome = run_match(&config, "task", &[], &out).unwrap();
+    let outcome = run_match(&config, LLMS, "task", &[], &out).unwrap();
     assert!(
         start.elapsed() < Duration::from_secs(5),
         "took {:?}",
@@ -120,7 +122,7 @@ fn competitors_run_in_parallel() {
     let tmp = tempfile::tempdir().unwrap();
 
     let start = Instant::now();
-    let outcome = run_match(&config, "task", &[], &tmp.path().join("run")).unwrap();
+    let outcome = run_match(&config, LLMS, "task", &[], &tmp.path().join("run")).unwrap();
     // In series this would take at least 3s.
     assert!(
         start.elapsed() < Duration::from_millis(2500),
@@ -134,4 +136,46 @@ fn competitors_run_in_parallel() {
             .all(|e| e.finish == Finish::Completed)
     );
     assert_eq!(outcome.winner.as_deref(), Some("c"));
+}
+
+#[test]
+fn opencode_agents_get_llm_config_only_while_running() {
+    use std::os::unix::fs::PermissionsExt;
+    // A stand-in `opencode` that saves the project config it finds in its cwd.
+    let tmp = tempfile::tempdir().unwrap();
+    let opencode = tmp.path().join("bin/opencode");
+    fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    fs::write(&opencode, "#!/bin/sh\ncp opencode.json seen.json\n").unwrap();
+    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = Config::parse(&format!(
+        r#"
+        [[competitors]]
+        name = "oc"
+        command = ["{oc}", "{{prompt}}"]
+        [[competitors]]
+        name = "other"
+        command = ["sh", "-c", "ls -A > seen.txt", "{{prompt}}"]
+        [judge]
+        name = "judge"
+        command = ["sh", "-c", "echo 'WINNER: entry-1'", "{{prompt}}"]
+        "#,
+        oc = opencode.display()
+    ))
+    .unwrap();
+    let out = tmp.path().join("run");
+    let llms = r#"{"providers": {"x": {}}}"#;
+
+    run_match(&config, llms, "task", &[], &out).unwrap();
+
+    let entry = out.join("arena/entry-1");
+    assert_eq!(fs::read_to_string(entry.join("seen.json")).unwrap(), llms);
+    assert!(
+        !entry.join("opencode.json").exists(),
+        "config left in the entry"
+    );
+    let other = fs::read_to_string(out.join("arena/entry-2/seen.txt")).unwrap();
+    assert!(
+        !other.contains("opencode.json"),
+        "non-opencode agent got the config"
+    );
 }
