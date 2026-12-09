@@ -1,0 +1,26 @@
+[1m[38;5;2mWinner: ollama-studio/qwen4:35b-a3b   → cagematch-runs/demo[0m
+[2m    │     for prime in primes:[0m
+[2m  [0m[38;5;6m┌ judge: qwen4 (judge) ────────────────────────────────────────────────────────────────────────────┐[39m
+[2m  [0m[38;5;6m│[39m**entry-1 — 8/10**                                                                                [38;5;6m│[39m
+[2m  [0m[38;5;6m│[39mCorrect and well-structured: a clean `is_prime` with the 2/odd shortcut, a reusable `first_n_prime[38;5;6m│[39m
+[2m  [0m[38;5;6m│[39ms(n)` helper, docstrings, and a `__main__` guard. Minor quibble: it prints the Python list repr (`[38;5;6m│[39m
+[2m  [0m[38;5;6m│[39m[2, 3, 5, ...]`), which is a reasonable but slightly less clean interpretation of "prints the firs[38;5;6m│[39m
+▾ [38;5;6m│[39mt 20 primes."                                                                                     [38;5;6m│[39m
+[2m  [0m[38;5;6m│[39m                                                                                                  [38;5;6m│[39m
+[2m  [0m[38;5;6m│[39m**entry-2 — 7/10**                                                                                [38;5;6m│[39m
+[2m  [0m[38;5;6m│[39mCorrect output (one prime per line, arguably the most literal reading). Code is fine but the least[38;5;6m│[39m
+[2m  [0m[38;5;6m│[39m polished: trailing whitespace on line 17, `int(n**0.5)` floating-point square root where `math.is[38;5;6m│[39m
+[2m  [0m[38;5;6m│[39mqrt` would be exact and idiomatic, no type hints, and the logic lives inline in `main` rather than[38;5;6m│[39m
+[2m  [0m[38;5;6m│[39m being reusable.                                                                                  [38;5;6m│[39m
+[2m  [0m[38;5;6m│[39m                                                                                                  [38;5;6m│[2m[39mun
+  [0m[38;5;6m│[39m**entry-3 — 9/10**                                                                                [38;5;6m│[39m
+[7m▾ [0m[38;5;6m│[39mCorrect, and the highest quality of the three: type hints throughout, module and function docstrin[38;5;6m│[39m
+[2m  [0m[38;5;6m│[39mgs, a `main()` guard, and an efficient algorithm that trial-divides only by previously found prime[38;5;6m│[39m
+[2m  [0m[38;5;6m│[39ms (with the `p * p <= candidate` cutoff). Output is a tidy single line of space-separated primes. [38;5;6m│[2m[39min
+  [0m[38;5;6m│[39mOnly nitpick: the `all(... if ...)` generator with a filter is slightly cleverer than it needs to [38;5;6m│[2m[39mme
+  [0m[38;5;6m│[39mbe, but it's correct and readable.                                                                [38;5;6m│[2m[39m.
+  [0m[38;5;6m│[39m                                                                                                  [38;5;6m│[2m[39mo
+  [0m[38;5;6m│[39mWINNER: entry-3                                                                                   [38;5;6m│[39m
+[2m  [0m[38;5;6m└ 75/75 ───────────────────────────────────────────────────────────────────────────────────────────┘[39m
+[2m    │ WINNER: entry-3[0m
+[2m↑↓ PgUp PgDn scroll  Home/End top/follow  Esc close

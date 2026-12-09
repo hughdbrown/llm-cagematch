@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 1920px; height: 1080px; overflow: hidden; background: #0a0d13; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "SF Pro Display", "Helvetica Neue", sans-serif; color: #fff; }
+  .layer { position: absolute; inset: 0; }
+  #bg { background: radial-gradient(ellipse 1100px 800px at 78% 30%, rgba(34,211,238,.13), transparent 70%),
+                    radial-gradient(ellipse 900px 700px at 15% 85%, rgba(168,85,247,.12), transparent 70%); }
+  .scene { position: absolute; inset: 0; visibility: hidden; }
+  .center { position: absolute; left: 0; right: 0; text-align: center; }
+  #ver { font: 800 230px Menlo, monospace; letter-spacing: -.05em; color: #22d3ee; top: 380px; }
+  #hookline { top: 250px; font-weight: 800; font-size: 76px; }
+  #hookname { top: 690px; font: 700 40px Menlo, monospace; color: #8b949e; }
+  .pill { position: absolute; left: 130px; top: 300px; padding: 10px 24px; border-radius: 99px;
+          font: 800 30px Menlo, monospace; color: #0a0d13; background: #22d3ee; }
+  .head { position: absolute; left: 130px; top: 380px; width: 660px; font-weight: 800; font-size: 70px; line-height: 1.08;
+          letter-spacing: -.015em; }
+  .sub { position: absolute; left: 130px; width: 640px; font-weight: 500; font-size: 34px; line-height: 1.3; color: #9aa4b2; }
+  .panel { position: absolute; left: 860px; top: 250px; width: 940px; height: 580px; border-radius: 18px;
+           background: #0d1117; box-shadow: 0 30px 90px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.08); overflow: hidden; }
+  .bar { height: 44px; background: #161b22; display: flex; align-items: center; padding-left: 18px; gap: 9px;
+         font: 600 17px -apple-system, sans-serif; color: #8b949e; }
+  .bar i { width: 13px; height: 13px; border-radius: 50%; display: inline-block; }
+  .bar span { margin-left: 16px; }
+  .code { padding: 26px 30px; font: 26px/38px Menlo, monospace; white-space: pre; color: #d8dee9; }
+  .ln { opacity: 0; }
+  .race { padding: 50px 46px; }
+  .lane { margin-bottom: 46px; }
+  .lane .top { display: flex; justify-content: space-between; font: 600 27px Menlo, monospace; margin-bottom: 14px; }
+  .track { height: 22px; border-radius: 11px; background: #1b222c; overflow: hidden; }
+  .fill { height: 100%; border-radius: 11px; width: 0; }
+  #term { position: absolute; left: 333px; top: 250px; width: 1254px; border-radius: 14px; overflow: hidden;
+          background: #0d1117; box-shadow: 0 30px 90px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.08); transform-origin: 50% 0; }
+  #term pre { margin: 0; padding: 14px 16px; font: 20px/25px Menlo, monospace; color: #d8dee9; height: 678px; white-space: pre; }
+  #s5head { top: 95px; font-weight: 800; font-size: 70px; }
+  #s5pill { position: absolute; left: 50%; top: 40px; transform: translateX(-50%); }
+  #mark { top: 250px; font: 800 110px Menlo, monospace; color: #22d3ee; letter-spacing: -.03em; }
+  #markv { top: 395px; font: 700 40px Menlo, monospace; color: #8b949e; }
+  #stats { top: 540px; font-weight: 700; font-size: 52px; }
+  #next { top: 650px; font-weight: 800; font-size: 64px; color: #f5c451; }
+</style>
+</head>
+<body>
+<div class="layer" id="bg"></div>
+
+<div class="scene" id="s1">
+  <div class="center" id="hookline">One day. Six versions.</div>
+  <div class="center" id="ver">v0.1.0</div>
+  <div class="center" id="hookname">llm-cagematch</div>
+</div>
+
+<div class="scene" id="s2">
+  <div class="pill">v0.1</div>
+  <div class="head">Models compete. A blind judge picks.</div>
+  <div class="sub" style="top:560px">Same prompt, separate folders. The judge only sees entry-1, entry-2…</div>
+  <div class="panel"><div class="bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span>terminal</span></div>
+<div class="code" id="cli"><div class="ln"><span style="color:#8b949e">$</span> llm-cagematch task.md</div><div class="ln" style="color:#8b949e">[entry-1] starting qwen4-studio</div><div class="ln" style="color:#8b949e">[entry-2] starting coder-spark</div><div class="ln" style="color:#8b949e">[judge] running qwen4-judge</div><div class="ln">entry-1  qwen4-studio  <span style="color:#5fd38d">(completed)</span></div><div class="ln">entry-2  coder-spark   <span style="color:#5fd38d">(completed)</span></div><div class="ln" style="color:#5fd38d;font-weight:700">Winner: qwen4-studio</div></div></div>
+</div>
+
+<div class="scene" id="s3">
+  <div class="pill">v0.2 – v0.3</div>
+  <div class="head">Parallel runs. Time limits.</div>
+  <div class="sub" style="top:560px">Every model races at once. Out of time? Its partial work still gets judged.</div>
+  <div class="panel"><div class="bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span>timeout_secs = 300</span></div>
+    <div class="race" id="race"></div></div>
+</div>
+
+<div class="scene" id="s4">
+  <div class="pill">v0.4</div>
+  <div class="head">Bring your own LLM servers.</div>
+  <div class="sub" style="top:560px">One opencode-format llms.json. Swap it with --llms.</div>
+  <div class="panel"><div class="bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span>llms.json</span></div>
+<div class="code" id="json" style="font-size:24px;line-height:36px"></div></div>
+</div>
+
+<div class="scene" id="s5">
+  <div class="pill" id="s5pill">v0.5</div>
+  <div class="center" id="s5head">Now it's a live TUI.</div>
+  <div id="term"><div class="bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span>llm-cagematch — task.md</span></div><pre id="pre"></pre></div>
+</div>
+
+<div class="scene" id="s6">
+  <div class="center" id="mark">llm-cagematch</div>
+  <div class="center" id="markv">v0.5.0</div>
+  <div class="center" id="stats">20 tests passing · live-tested on local models</div>
+  <div class="center" id="next">Next: Claude &amp; Codex enter the ring.</div>
+</div>
+
+<script src="frames.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const p = (t, a, b) => clamp((t - a) / (b - a));
+const eo = (x) => 1 - Math.pow(1 - x, 3);
+const lerp = (a, b, x) => a + (b - a) * x;
+const style = (el, o, tf = '') => { el.style.opacity = o; el.style.transform = tf; };
+
+const SCENES = [['s1', 0, 2.5], ['s2', 2.5, 5.5], ['s3', 5.5, 9.0], ['s4', 9.0, 12.0], ['s5', 12.0, 16.5], ['s6', 16.5, 20.01]];
+// Staggered change: old scene leaves over the last 0.25s, new one arrives over 0.35s after the cut.
+const presence = (t, a, b, i) => {
+  const inn = i === 0 ? 1 : eo(p(t, a + 0.05, a + 0.4));
+  const out = i === SCENES.length - 1 ? 0 : p(t, b - 0.25, b);
+  return [inn, out];
+};
+const slideIn = (el, t, start, dy = 28) => { const x = eo(p(t, start, start + 0.35)); style(el, x, `translateY(${(1 - x) * dy}px)`); };
+
+// Scene 1: version counter.
+const VERSIONS = ['v0.1.0', 'v0.2.0', 'v0.3.0', 'v0.3.1', 'v0.4.0', 'v0.5.0'];
+
+// Scene 3: race lanes.
+const LANES = [
+  { name: 'entry-1', done: 0.42, color: '#5fd38d' },
+  { name: 'entry-2', done: 0.78, color: '#5fd38d' },
+  { name: 'entry-3', done: null, color: '#d68cff' },
+];
+$('race').innerHTML = LANES.map((l, i) => `<div class="lane"><div class="top"><span>${l.name}</span><span id="st${i}"></span></div>
+  <div class="track"><div class="fill" id="fl${i}" style="background:${l.color}"></div></div></div>`).join('');
+
+// Scene 4: JSON lines.
+const J = (k) => `<span style="color:#67e8f9">"${k}"</span>`, S = (v) => `<span style="color:#f5c451">"${v}"</span>`;
+const JSON_LINES = [
+  '{', `  ${J('providers')}: {`, `    ${J('ollama-studio')}: {`,
+  `      ${J('package')}: ${S('aisdk:@ai-sdk/openai-compatible')},`,
+  `      ${J('settings')}: {`, `        ${J('baseURL')}: ${S('http://studio.local:11434/v1')}`, '      },',
+  `      ${J('models')}: {`, `        ${J('qwen4:35b-a3b')}: { … },`, `        ${J('gemma4:31b')}: { … }`,
+  '      }', '    }', '  }', '}',
+];
+$('json').innerHTML = JSON_LINES.map((l) => `<div class="ln">${l}</div>`).join('');
+
+// Scene 5: real TUI captures, video time → capture time.
+const frameAt = (rt) => { let f = FRAMES[0]; for (const x of FRAMES) { if (x.t <= rt) f = x; else break; } return f; };
+const DONE = FRAMES.find((f) => f.name.includes('done'));
+const MAP = [[12.3, 0], [13.6, 5.24], [13.65, 5.6], [14.2, 8.8], [14.25, 9.13], [15.3, 32]];
+const capTime = (t) => { for (let i = 1; i < MAP.length; i++) if (t <= MAP[i][0]) { const [v0, r0] = MAP[i - 1], [v1, r1] = MAP[i]; return lerp(r0, r1, clamp((t - v0) / (v1 - v0))); } return 32; };
+let shown = null;
+
+window.render = (t) => {
+  SCENES.forEach(([id, a, b], i) => {
+    const el = $(id), on = t >= a && t < b;
+    el.style.visibility = on ? 'visible' : 'hidden';
+    if (!on) return;
+    const [inn, out] = presence(t, a, b, i);
+    el.style.opacity = inn * (1 - out);
+    el.style.transform = `translateX(${-out * 60}px)`;
+  });
+
+  if (t < 2.5) {
+    slideIn($('hookline'), t, 0.05);
+    const idx = clamp(Math.floor((t - 0.5) / 0.25) + 1, 0, 5);
+    const ver = $('ver'); ver.textContent = VERSIONS[t < 0.5 ? 0 : idx];
+    const since = t < 0.5 ? t : t - (0.5 + (idx - 1) * 0.25);
+    style(ver, eo(p(t, 0, 0.3)), `scale(${1 + 0.08 * Math.exp(-since * 14)})`);
+    ver.style.color = idx === 5 ? '#5fd38d' : '#22d3ee';
+    slideIn($('hookname'), t, 0.3, 16);
+  } else if (t < 5.5) {
+    document.querySelectorAll('#cli .ln').forEach((ln, i) => {
+      const x = eo(p(t, 2.75 + i * 0.25, 2.95 + i * 0.25)); style(ln, x, `translateX(${(1 - x) * 14}px)`);
+    });
+  } else if (t < 9) {
+    const k = p(t, 5.8, 7.8); // 0 → 300 seconds of match time
+    LANES.forEach((l, i) => {
+      const done = l.done !== null && k >= l.done;
+      const frac = l.done === null ? k : Math.min(k / l.done, 1);
+      $(`fl${i}`).style.width = (frac * 100) + '%';
+      const st = $(`st${i}`);
+      if (done) { st.textContent = `completed ${Math.round(l.done * 300)}s`; st.style.color = '#5fd38d'; }
+      else if (l.done === null && k >= 1) { st.textContent = 'timed out 300s · still judged'; st.style.color = '#d68cff'; }
+      else { st.textContent = `running ${Math.round(k * 300)}s / 300s`; st.style.color = '#f5c451'; }
+      $(`fl${i}`).style.background = done ? '#5fd38d' : (l.done === null && k >= 1 ? '#d68cff' : '#f5c451');
+    });
+  } else if (t < 12) {
+    document.querySelectorAll('#json .ln').forEach((ln, i) => {
+      const x = eo(p(t, 9.3 + i * 0.09, 9.5 + i * 0.09)); style(ln, x, `translateX(${(1 - x) * 14}px)`);
+    });
+  } else if (t < 16.5) {
+    const f = t >= 15.3 ? DONE : frameAt(capTime(t));
+    if (f !== shown) { $('pre').innerHTML = f.html; shown = f; }
+    const zoom = eo(p(t, 15.3, 15.6));
+    $('term').style.transform = `translateY(${-zoom * 0}px) scale(${lerp(1, 1.08, zoom)})`;
+  } else {
+    slideIn($('mark'), t, 16.6); slideIn($('markv'), t, 16.75, 16);
+    slideIn($('stats'), t, 16.95); slideIn($('next'), t, 17.7);
+  }
+};
+window.render(0);
+</script>
+</body>
+</html>

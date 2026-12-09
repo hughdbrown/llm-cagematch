@@ -1,0 +1,11 @@
+[[competitors]]
+name = "claude-opus"
+command = ["claude", "-p", "--dangerously-skip-permissions", "--model", "opus", "{prompt}"]
+
+[[competitors]]
+name = "codex"
+command = ["codex", "exec", "--full-auto", "{prompt}"]
+
+[judge]
+name = "qwen4 (judge)"
+command = ["opencode", "run", "--auto", "--model", "ollama-studio/qwen4:35b-a3b", "{prompt}"]

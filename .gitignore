@@ -1,3 +1,11 @@
 /target
 /cagematch-runs
 /cagematch.toml
+# brag video build output (regenerate with brag-output/work/build.sh)
+/brag-output/work/frames-*/
+/brag-output/work/stills-*/
+/brag-output/work/*.wav
+/brag-output/work/frames.js
+/brag-output/work/frames.json
+/brag-output/work/check.png
+/brag-output/work/demo/cagematch-runs/

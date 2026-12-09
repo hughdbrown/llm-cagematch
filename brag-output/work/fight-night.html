@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 1920px; height: 1080px; overflow: hidden; background: #07080b; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "SF Pro Display", "Helvetica Neue", sans-serif; color: #fff; }
+  .layer { position: absolute; inset: 0; }
+  #mesh {
+    background:
+      repeating-linear-gradient(45deg, rgba(200,210,230,.07) 0 2px, transparent 2px 44px),
+      repeating-linear-gradient(-45deg, rgba(200,210,230,.07) 0 2px, transparent 2px 44px);
+    inset: -100px;
+  }
+  #spot { background: radial-gradient(ellipse 900px 700px at 50% 8%, rgba(255,240,200,.16), transparent 70%),
+                      radial-gradient(ellipse 1400px 900px at 50% 50%, transparent 40%, rgba(0,0,0,.85) 100%); }
+  #flash { background: #fff; opacity: 0; }
+  .hook { position: absolute; left: 0; right: 0; text-align: center; font-weight: 900; font-size: 150px;
+          letter-spacing: -.02em; line-height: 1; text-transform: uppercase; }
+  .gold { color: #f5c451; }
+  #win { position: absolute; left: 333px; top: 300px; width: 1254px; border-radius: 14px; overflow: hidden;
+         background: #0d1117; box-shadow: 0 40px 120px rgba(0,0,0,.8), 0 0 0 1px rgba(255,255,255,.08);
+         transform-origin: 0 0; }
+  #bar { height: 40px; background: #161b22; display: flex; align-items: center; padding-left: 16px; gap: 9px;
+         font: 600 16px -apple-system, sans-serif; color: #8b949e; }
+  #bar i { width: 13px; height: 13px; border-radius: 50%; display: inline-block; }
+  #bar span { margin-left: 18px; }
+  pre { margin: 0; padding: 14px 16px; font: 20px/25px Menlo, "SF Mono", monospace; color: #d8dee9;
+        height: 678px; white-space: pre; position: relative; }
+  .mask { position: absolute; background: #0d1117; top: 14px; height: 650px; display: none; }
+  .hl { position: absolute; border: 3px solid #f5c451; border-radius: 6px; box-shadow: 0 0 30px rgba(245,196,81,.55);
+        opacity: 0; }
+  #capwrap { position: absolute; left: 0; right: 0; top: 0; height: 250px;
+             background: linear-gradient(#07080b 55%, rgba(7,8,11,0)); }
+  #label { position: absolute; top: 52px; left: 0; right: 0; text-align: center; font-weight: 800; font-size: 30px;
+           letter-spacing: .32em; color: #f5c451; }
+  #caption { position: absolute; top: 96px; left: 0; right: 0; text-align: center; font-weight: 800; font-size: 76px;
+             letter-spacing: -.01em; }
+  #chip { position: absolute; top: 196px; left: 50%; transform: translateX(-50%); padding: 8px 22px; border-radius: 99px;
+          border: 2px solid #f5c451; color: #f5c451; font: 700 26px Menlo, monospace; white-space: nowrap; }
+  #key { position: absolute; left: 50%; top: 50%; width: 300px; height: 220px; margin: -110px 0 0 -150px;
+         border-radius: 32px; background: linear-gradient(#2a2f38, #15181d); border: 3px solid #f5c451;
+         display: flex; align-items: center; justify-content: center; font: 800 110px -apple-system, sans-serif;
+         color: #fff; box-shadow: 0 18px 0 #0a0c0f, 0 30px 80px rgba(0,0,0,.8); }
+  #belt { text-align: center; }
+  #belt .w { position: absolute; left: 0; right: 0; top: 250px; font-weight: 900; text-transform: uppercase; font-size: 92px; letter-spacing: .42em;
+             padding-left: .42em;
+             background: linear-gradient(180deg, #fff3c4, #f5c451 45%, #b8862b); -webkit-background-clip: text; color: transparent; }
+  #belt .m { position: absolute; left: 0; right: 0; top: 380px; font: 800 150px Menlo, monospace; letter-spacing: -.04em; }
+  #belt .d { position: absolute; left: 0; right: 0; top: 580px; font-weight: 600; font-size: 44px; color: #aab2bf; }
+  #glow { background: radial-gradient(ellipse 1100px 520px at 50% 47%, rgba(245,196,81,.22), transparent 70%); }
+  #mark { position: absolute; left: 0; right: 0; top: 730px; text-align: center; }
+  #mark .n { font: 800 96px Menlo, monospace; color: #22d3ee; letter-spacing: -.03em; }
+  #mark .t { margin-top: 18px; font-weight: 700; font-size: 46px; color: #fff; }
+</style>
+</head>
+<body>
+<div class="layer" id="mesh"></div>
+<div class="layer" id="spot"></div>
+
+<div class="layer" id="hook">
+  <div class="hook" id="h1" style="top:250px">Three models.</div>
+  <div class="hook" id="h2" style="top:465px">One prompt.</div>
+  <div class="hook gold" id="h3" style="top:680px">One judge.</div>
+</div>
+
+<div id="win">
+  <div id="bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i>
+    <span>llm-cagematch — task.md</span></div>
+  <pre id="pre"></pre>
+  <div id="marks" style="position:absolute;left:0;top:40px;right:0;bottom:0"></div>
+</div>
+<div id="capwrap"><div id="label"></div><div id="caption"></div><div id="chip">300s on the clock</div></div>
+<div id="key">⌃R</div>
+
+<div class="layer" id="belt">
+  <div class="layer" id="glow"></div>
+  <div class="w" id="bw">Winner</div>
+  <div class="m" id="bm">qwen4:35b-a3b</div>
+  <div class="d" id="bd">ollama-studio · finished in 26s · judge score 9/10</div>
+  <div id="mark"><div class="n">llm-cagematch</div><div class="t">May the best model win.</div></div>
+</div>
+<div class="layer" id="flash"></div>
+
+<script src="frames.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const p = (t, a, b) => clamp((t - a) / (b - a));
+const eo = (x) => 1 - Math.pow(1 - x, 3);
+const eio = (x) => x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+const lerp = (a, b, x) => a + (b - a) * x;
+const style = (el, o, tf = '') => { el.style.opacity = o; el.style.transform = tf; el.style.visibility = o > 0.001 ? 'visible' : 'hidden'; };
+
+// Map video time to real capture time, piecewise linear: [[video, real], ...].
+const MAP = [[3.3, 0], [6.2, 5.24], [6.6, 5.6], [8.0, 8.8], [8.05, 9.13], [10.0, 24.0], [13.5, 62.0]];
+const capTime = (t) => {
+  if (t <= MAP[0][0]) return 0;
+  for (let i = 1; i < MAP.length; i++) if (t <= MAP[i][0]) {
+    const [v0, r0] = MAP[i - 1], [v1, r1] = MAP[i]; return lerp(r0, r1, (t - v0) / (v1 - v0));
+  }
+  return MAP[MAP.length - 1][1];
+};
+const frameAt = (rt) => { let f = FRAMES[0]; for (const x of FRAMES) { if (x.t <= rt) f = x; else break; } return f; };
+const OVERLAY = FRAMES.find((f) => f.name.includes('overlay'));
+let shown = null;
+const pre = $('pre');
+const showFrame = (f) => { if (shown !== f) { pre.innerHTML = f.html; shown = f; } };
+
+// Terminal geometry for zooms and highlights.
+const probe = document.createElement('span'); probe.textContent = 'M'.repeat(100);
+probe.style.font = '20px Menlo, "SF Mono", monospace'; probe.style.position = 'absolute'; probe.style.visibility = 'hidden';
+document.body.appendChild(probe);
+const CW = probe.getBoundingClientRect().width / 100, LH = 25, PADX = 16, PADY = 14, BAR = 40;
+probe.remove();
+const REST_S = 1.12, WIN_X = (1920 - 1254 * REST_S) / 2, WIN_Y = 252;
+const local = (col, line) => [PADX + col * CW, BAR + PADY + line * LH];
+
+const marks = $('marks');
+const masks = [0, 1].map(() => { const m = document.createElement('div'); m.className = 'mask'; marks.appendChild(m); return m; });
+masks[0].style.left = '0px'; masks[0].style.width = (PADX + 2 * CW) + 'px';
+masks[1].style.left = (PADX + 100.6 * CW) + 'px'; masks[1].style.width = (5 * CW) + 'px';
+const hls = [[3, 15, 18], [3, 22, 15]].map(([col, line, len]) => {
+  const h = document.createElement('div'); h.className = 'hl'; marks.appendChild(h);
+  h.style.left = (PADX + col * CW - 8) + 'px'; h.style.top = (PADY + line * LH - 3) + 'px';
+  h.style.width = (len * CW + 16) + 'px'; h.style.height = (LH + 6) + 'px'; return h;
+});
+
+// Camera on the terminal: focus point (col, line) placed at screen (fx, fy) at scale s.
+const camera = (t) => {
+  const rest = { col: 52, line: 13, s: REST_S };
+  const z4 = { col: 46, line: 15.5, s: 1.8 };
+  const z5a = { col: 51.5, line: 15.5, s: 1.44 }, z5b = { col: 51.5, line: 18.5, s: 1.44 };
+  const mix = (a, b, x) => ({ col: lerp(a.col, b.col, x), line: lerp(a.line, b.line, x), s: lerp(a.s, b.s, x) });
+  if (t < 10) return rest;
+  if (t < 13.5) return mix(rest, z4, eio(p(t, 10, 10.6)));
+  return mix(z5a, z5b, eio(p(t, 14.2, 16.6)));
+};
+
+const SLAMS = [0, 1, 2, 6.5, 17];
+const CAPS = [
+  [3.0, 6.5, 'ROUND 1 · PICK', 'Pick your fighters.'],
+  [6.5, 10.0, 'ROUND 2 · FIGHT', 'All three fight at once.'],
+  [10.0, 13.5, 'ROUND 3 · WATCH', 'Watch every model work, live.'],
+  [13.5, 17.0, 'ROUND 4 · JUDGE', 'A blind judge scores the code.'],
+];
+
+window.render = (t) => {
+  // Background drift and flash on every slam.
+  $('mesh').style.transform = `translate(${(t * 6) % 62}px, ${(t * 3) % 62}px)`;
+  let flash = 0, shake = 0;
+  for (const s of SLAMS) if (t >= s) { const d = t - s; flash = Math.max(flash, .38 * Math.exp(-d * 11)); shake = 10 * Math.exp(-d * 9) * Math.sin(d * 95); }
+  $('flash').style.opacity = flash;
+
+  // 1. Hook.
+  const inHook = t < 3;
+  ['h1', 'h2', 'h3'].forEach((id, i) => {
+    const s0 = i, x = p(t, s0, s0 + .16);
+    style($(id), inHook ? clamp(x * 3) : 0, `scale(${1 + .55 * (1 - eo(x))})`);
+  });
+  $('hook').style.transform = `translateX(${inHook ? shake : 0}px)`;
+
+  // 2–5. Terminal.
+  const termOn = t >= 3 && t < 17;
+  const enter = eo(p(t, 3, 3.45));
+  const cam = camera(t);
+  const [lx, ly] = local(cam.col, cam.line);
+  const restXY = [WIN_X + REST_S * lx, WIN_Y + REST_S * ly]; // where the focus point sits at rest
+  const target = t < 10 ? restXY : [960, 640];
+  const k = t < 10 ? 0 : (t < 13.5 ? eio(p(t, 10, 10.6)) : 1);
+  const fx = lerp(restXY[0], target[0], k), fy = lerp(restXY[1], target[1], k);
+  const tx = fx - cam.s * lx, ty = fy - cam.s * ly + (1 - enter) * 320;
+  const enterScale = lerp(.88, 1, enter);
+  $('win').style.left = '0px'; $('win').style.top = '0px';
+  style($('win'), termOn ? enter : 0,
+    `translate(${tx + (1 - enterScale) * 627 * cam.s + (t >= 6.5 && t < 7 ? shake : 0)}px, ${ty}px) scale(${cam.s * enterScale})`);
+  if (termOn) showFrame(t >= 13.5 ? OVERLAY : frameAt(capTime(t)));
+  masks.forEach((m) => m.style.display = t >= 13.5 ? 'block' : 'none');
+  hls[0].style.opacity = t >= 13.5 ? eo(p(t, 14.2, 14.5)) * (1 - p(t, 15.6, 15.9)) : 0;
+  hls[1].style.opacity = t >= 13.5 ? eo(p(t, 15.8, 16.1)) : 0;
+
+  // Captions.
+  const cap = CAPS.find(([a, b]) => t >= a && t < b);
+  style($('capwrap'), cap ? 1 : 0);
+  if (cap) {
+    $('label').textContent = cap[2]; $('caption').textContent = cap[3];
+    const x = eo(p(t, cap[0] + .05, cap[0] + .35));
+    style($('label'), x, `translateY(${(1 - x) * 20}px)`);
+    style($('caption'), x, `translateY(${(1 - x) * 30}px)`);
+  }
+  const chip = eo(p(t, 7.3, 7.6));
+  style($('chip'), t >= 6.5 && t < 10 ? chip : 0, `translateX(-50%) scale(${lerp(.8, 1, chip)})`);
+
+  // ⌃R keycap.
+  const kin = eo(p(t, 6.45, 6.6)), press = p(t, 6.55, 6.62) - p(t, 6.68, 6.78), kout = p(t, 7.05, 7.3);
+  style($('key'), t >= 6.45 && t < 7.3 ? kin * (1 - kout) : 0,
+    `translateY(${press * 14}px) scale(${lerp(1.35, 1, kin) * (1 - .06 * press)})`);
+
+  // 6. Belt.
+  const belt = t >= 17;
+  style($('belt'), belt ? 1 : 0);
+  if (belt) {
+    const up = eio(p(t, 19, 19.5));
+    const w = p(t, 17.0, 17.16), m = eo(p(t, 17.3, 17.6)), d = eo(p(t, 17.6, 17.9));
+    style($('bw'), clamp(w * 3), `translateY(${-up * 110}px) scale(${(1 + .5 * (1 - eo(w))) * lerp(1, .8, up)})`);
+    style($('bm'), m, `translateY(${(1 - m) * 40 - up * 150}px) scale(${lerp(1, .78, up)})`);
+    style($('bd'), d, `translateY(${(1 - d) * 30 - up * 200}px)`);
+    const mk = eo(p(t, 19.15, 19.6));
+    style($('mark'), mk, `translateY(${(1 - mk) * 40}px)`);
+    $('glow').style.opacity = .7 + .3 * Math.sin(t * 3);
+  }
+};
+window.render(0);
+</script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+[38;5;3mMatch running → cagematch-runs/demo[39m
+[7m▸ ollama-spark/qwen3-coder-next:latest         [38;5;3mrunning 0s / 300s[0m
+▸ ollama-studio/gemma4:31b                     [38;5;3mrunning 0s / 300s[39m
+▸ ollama-studio/qwen4:35b-a3b                  [38;5;3mrunning 0s / 300s[39m
+▸ judge: qwen4 (judge)                         [38;5;8mwaiting[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[2m↑↓ move  Space expand  a all  Enter full output  q quit (stops running models)
