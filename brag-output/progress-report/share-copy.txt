@@ -1,0 +1,1 @@
+Day one of llm-cagematch: six versions, from a CLI that prints a winner to a live TUI where local models race against the clock and a blind judge scores the code. Claude and Codex enter the ring next.
