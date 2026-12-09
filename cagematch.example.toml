@@ -1,6 +1,9 @@
 # Copy to cagematch.toml. Each command is an argv array (no shell); the
 # argument containing {prompt} receives the full prompt text.
 # Competitors run in parallel, each in its own fresh temp directory.
+#
+# The TUI offers these competitors plus every model in the LLM config
+# (llms.json, or --llms FILE), run with opencode. Competitors are optional here.
 
 # Skills competitors are told to use when run with --ui (default shown).
 ui_skills = ["hallmark"]
@@ -15,11 +18,6 @@ command = ["claude", "-p", "--dangerously-skip-permissions", "--model", "opus", 
 [[competitors]]
 name = "codex"
 command = ["codex", "exec", "--full-auto", "{prompt}"]
-
-[[competitors]]
-name = "qwen4-studio"
-# Models come from the LLM config (llms.json, or --llms FILE).
-command = ["opencode", "run", "--auto", "--model", "ollama-studio/qwen4:35b-a3b", "{prompt}"]
 
 # The judge runs inside the arena directory holding entry-1..N.
 [judge]

@@ -18,6 +18,9 @@ use std::fs::{self, File};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,22 +30,8 @@ pub const PROMPT_PLACEHOLDER: &str = "{prompt}";
 /// File name opencode reads as project config from its working directory.
 const OPENCODE_CONFIG_FILE: &str = "opencode.json";
 
-/// Read the LLM server config: an opencode config file in JSON.
-pub fn load_llm_config(path: &Path) -> Result<String> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("reading LLM config {}", path.display()))?;
-    let json: serde_json::Value = serde_json::from_str(&text)
-        .with_context(|| format!("LLM config {} is not valid JSON", path.display()))?;
-    ensure!(
-        json.get("providers").is_some_and(|p| p.is_object()),
-        "LLM config {} has no \"providers\" object",
-        path.display()
-    );
-    Ok(text)
-}
-
 /// A competing LLM agent.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Competitor {
     pub name: String,
@@ -57,8 +46,27 @@ fn default_timeout_secs() -> u64 {
     300
 }
 
+impl Competitor {
+    /// A competitor that runs `model` (`provider/model` from the LLM config) in opencode.
+    pub fn opencode(model: &str) -> Self {
+        let command = [
+            "opencode",
+            "run",
+            "--auto",
+            "--model",
+            model,
+            PROMPT_PLACEHOLDER,
+        ];
+        Self {
+            name: model.to_owned(),
+            command: command.map(str::to_owned).to_vec(),
+            timeout_secs: default_timeout_secs(),
+        }
+    }
+}
+
 /// The judging LLM agent. It has no time limit.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Judge {
     pub name: String,
@@ -70,9 +78,11 @@ pub struct Judge {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Competitors beyond the models in the LLM config, such as claude or codex.
+    #[serde(default)]
     pub competitors: Vec<Competitor>,
     pub judge: Judge,
-    /// Skills competitors are told to use on UI tasks (`--ui`).
+    /// Skills competitors are told to use on UI tasks.
     #[serde(default = "default_ui_skills")]
     pub ui_skills: Vec<String>,
 }
@@ -102,11 +112,6 @@ impl Config {
     /// Parse and validate config text.
     pub fn parse(text: &str) -> Result<Self> {
         let config: Config = toml::from_str(text)?;
-        ensure!(
-            config.competitors.len() >= 2,
-            "need at least two competitors, found {}",
-            config.competitors.len()
-        );
         check_agent(&config.judge.name, &config.judge.command)?;
         let mut names = HashSet::new();
         for c in &config.competitors {
@@ -124,6 +129,55 @@ impl Config {
         }
         Ok(config)
     }
+
+    /// Every selectable competitor: the config's own, then each LLM config model
+    /// the config does not already name.
+    pub fn pool(&self, llms: &LlmConfig) -> Vec<Competitor> {
+        let mut pool = self.competitors.clone();
+        for model in &llms.models {
+            if !pool.iter().any(|c| &c.name == model) {
+                pool.push(Competitor::opencode(model));
+            }
+        }
+        pool
+    }
+}
+
+/// The LLM server config: an opencode config file in JSON.
+#[derive(Debug, Clone)]
+pub struct LlmConfig {
+    /// The file as read; written verbatim as each opencode agent's project config.
+    pub text: String,
+    /// Every `provider/model` it defines.
+    pub models: Vec<String>,
+}
+
+impl LlmConfig {
+    /// Read and validate an LLM config file.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("reading LLM config {}", path.display()))?;
+        Self::parse(text).with_context(|| format!("invalid LLM config {}", path.display()))
+    }
+
+    /// Parse and validate LLM config text.
+    pub fn parse(text: String) -> Result<Self> {
+        let json: serde_json::Value = serde_json::from_str(&text).context("not valid JSON")?;
+        let Some(providers) = json.get("providers").and_then(|p| p.as_object()) else {
+            bail!("no \"providers\" object");
+        };
+        let models = providers
+            .iter()
+            .flat_map(|(provider, p)| {
+                p.get("models")
+                    .and_then(|m| m.as_object())
+                    .into_iter()
+                    .flat_map(|m| m.keys())
+                    .map(move |model| format!("{provider}/{model}"))
+            })
+            .collect();
+        Ok(Self { text, models })
+    }
 }
 
 /// How an agent's run ended.
@@ -135,6 +189,19 @@ pub enum Finish {
     Failed,
     /// Stopped at its time limit.
     TimedOut,
+    /// Stopped because the match was cancelled.
+    Cancelled,
+}
+
+/// Progress of a running match.
+#[derive(Debug)]
+pub enum Event {
+    /// Competitor `index` started; its output goes to `log`.
+    Started { index: usize, log: PathBuf },
+    /// Competitor `index` stopped.
+    Finished { index: usize, finish: Finish },
+    /// The judge started; its verdict goes to `log`.
+    Judging { log: PathBuf },
 }
 
 /// One competitor's entry. Every entry is judged, however its run ended.
@@ -199,180 +266,198 @@ pub fn parse_winner(verdict: &str) -> Option<&str> {
         .filter(|label| !label.is_empty())
 }
 
-/// Run `command` in `dir`, sending stdout and stderr to `log`. Stops at `limit`,
-/// if given. Whatever the agent left running in its process group is killed.
-/// An `opencode` agent gets `llms` as its project config for the run.
-fn run_agent(
-    name: &str,
-    command: &[String],
-    prompt: &str,
-    dir: &Path,
-    log: &Path,
-    limit: Option<Duration>,
-    llms: &str,
-) -> Result<Finish> {
-    let llm_config = (Path::new(&command[0]).file_name() == Some("opencode".as_ref()))
-        .then(|| dir.join(OPENCODE_CONFIG_FILE));
-    if let Some(path) = &llm_config {
-        fs::write(path, llms).with_context(|| format!("writing {}", path.display()))?;
-    }
-    let args: Vec<String> = command
-        .iter()
-        .map(|a| a.replace(PROMPT_PLACEHOLDER, prompt))
-        .collect();
-    let out = File::create(log).with_context(|| format!("creating log {}", log.display()))?;
-    let err = out.try_clone().context("duplicating log handle")?;
-    let mut child = Command::new(&args[0])
-        .args(&args[1..])
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        // Own process group, so background jobs the agent starts can be killed with it.
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("starting '{name}' ({})", args[0]))?;
-    let deadline = limit.map(|limit| Instant::now() + limit);
-    let finish = loop {
-        if let Some(status) = child.try_wait().context("waiting for agent")? {
-            break if status.success() {
-                Finish::Completed
-            } else {
-                Finish::Failed
-            };
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            break Finish::TimedOut;
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
-    let pgid = libc::pid_t::try_from(child.id()).context("pid out of range")?;
-    // SAFETY: kill(2) takes plain integers and touches no memory. The negative pid
-    // names the group from process_group(0); a pgid is not reused while it has members.
-    unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    if finish == Finish::TimedOut {
-        child.wait().context("reaping timed-out agent")?;
-    }
-    if let Some(path) = &llm_config {
-        // Not part of the entry; a missing file just means the agent deleted it.
-        let _ = fs::remove_file(path);
-    }
-    Ok(finish)
+/// One match: who competes, on what, and where the results go.
+#[derive(Debug)]
+pub struct Match {
+    pub competitors: Vec<Competitor>,
+    pub judge: Judge,
+    /// LLM config text, given to opencode agents.
+    pub llms: String,
+    pub task: String,
+    /// Skills competitors are told to use.
+    pub skills: Vec<String>,
+    /// Output directory.
+    pub out: PathBuf,
+    /// Progress reports; sending to a closed channel is ignored.
+    pub events: Sender<Event>,
+    /// Set to stop every running agent and end the match.
+    pub cancel: Arc<AtomicBool>,
 }
 
-/// Run one competitor in a fresh work dir, then move that dir to `arena/<label>`.
-fn compete(
-    agent: &Competitor,
-    label: String,
-    task: &str,
-    skills: &[String],
-    llms: &str,
-    arena: &Path,
-    logs: &Path,
-) -> Result<Entry> {
-    // Fresh dir outside `out`, so this competitor cannot find the other entries.
-    let work = tempfile::Builder::new()
-        .prefix("cagematch-")
-        .tempdir()
-        .context("creating work directory")?;
-    let log = logs.join(format!("{label}.log"));
-    let prompt = competitor_prompt(task, skills, agent.timeout_secs);
-    let limit = Duration::from_secs(agent.timeout_secs);
-    let finish = run_agent(
-        &agent.name,
-        &agent.command,
-        &prompt,
-        work.path(),
-        &log,
-        Some(limit),
-        llms,
-    )
-    .unwrap_or_else(|e| {
-        eprintln!("[{label}] {}: {e:#}", agent.name);
-        Finish::Failed
-    });
-    eprintln!("[{label}] {} done: {finish:?}", agent.name);
-    let work = work.keep();
-    let dest = arena.join(&label);
-    // shortcut: rename fails across filesystems; copy recursively if temp and out ever differ.
-    fs::rename(&work, &dest).with_context(|| {
-        format!(
-            "moving {} to {} (work left in place)",
-            work.display(),
-            dest.display()
-        )
-    })?;
-    Ok(Entry {
-        label,
-        name: agent.name.clone(),
-        finish,
-    })
-}
-
-/// Run all competitors in parallel, then the judge. All output goes under `out`.
-pub fn run_match(
-    config: &Config,
-    llms: &str,
-    task: &str,
-    skills: &[String],
-    out: &Path,
-) -> Result<Outcome> {
-    let arena = out.join("arena");
-    let logs = out.join("logs");
-    for dir in [&arena, &logs] {
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    fs::write(out.join("task.md"), task).context("writing task.md")?;
-
-    let entries = thread::scope(|scope| {
-        let handles: Vec<_> = config
-            .competitors
-            .iter()
-            .enumerate()
-            .map(|(i, agent)| {
-                let label = format!("entry-{}", i + 1);
-                eprintln!("[{label}] starting {}", agent.name);
-                let (arena, logs) = (&arena, &logs);
-                scope.spawn(move || compete(agent, label, task, skills, llms, arena, logs))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("competitor thread panicked"))
-            .collect::<Result<Vec<Entry>>>()
-    })?;
-
-    let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
-    eprintln!("[judge] running {}", config.judge.name);
-    let verdict_path = out.join("verdict.md");
-    let judged = run_agent(
-        &config.judge.name,
-        &config.judge.command,
-        &judge_prompt(task, &labels),
-        &arena,
-        &verdict_path,
-        None,
-        llms,
-    )?;
-    if judged != Finish::Completed {
-        bail!(
-            "judge '{}' failed; see {}",
-            config.judge.name,
-            verdict_path.display()
+impl Match {
+    /// Run all competitors in parallel, then the judge. All output goes under `out`.
+    pub fn run(&self) -> Result<Outcome> {
+        ensure!(
+            self.competitors.len() >= 2,
+            "need at least two competitors, found {}",
+            self.competitors.len()
         );
+        let arena = self.out.join("arena");
+        let logs = self.out.join("logs");
+        for dir in [&arena, &logs] {
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        fs::write(self.out.join("task.md"), &self.task).context("writing task.md")?;
+
+        let entries = thread::scope(|scope| {
+            let (arena, logs) = (&arena, &logs);
+            let handles: Vec<_> = (0..self.competitors.len())
+                .map(|index| scope.spawn(move || self.compete(index, arena, logs)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("competitor thread panicked"))
+                .collect::<Result<Vec<Entry>>>()
+        })?;
+        ensure!(!self.cancel.load(Ordering::Relaxed), "match cancelled");
+
+        let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
+        let verdict_path = self.out.join("verdict.md");
+        let _ = self.events.send(Event::Judging {
+            log: verdict_path.clone(),
+        });
+        let judged = self.run_agent(
+            &self.judge.name,
+            &self.judge.command,
+            &judge_prompt(&self.task, &labels),
+            &arena,
+            &verdict_path,
+            None,
+        )?;
+        match judged {
+            Finish::Completed => {}
+            Finish::Cancelled => bail!("match cancelled"),
+            _ => bail!(
+                "judge '{}' failed; see {}",
+                self.judge.name,
+                verdict_path.display()
+            ),
+        }
+        let verdict = fs::read_to_string(&verdict_path).context("reading verdict")?;
+        let winner = parse_winner(&verdict).and_then(|label| {
+            entries
+                .iter()
+                .find(|e| e.label == label)
+                .map(|e| e.name.clone())
+        });
+        Ok(Outcome {
+            entries,
+            winner,
+            verdict_path,
+        })
     }
-    let verdict = fs::read_to_string(&verdict_path).context("reading verdict")?;
-    let winner = parse_winner(&verdict).and_then(|label| {
-        entries
+
+    /// Run competitor `index` in a fresh work dir, then move that dir to `arena/entry-N`.
+    fn compete(&self, index: usize, arena: &Path, logs: &Path) -> Result<Entry> {
+        let agent = &self.competitors[index];
+        let label = format!("entry-{}", index + 1);
+        // Fresh dir outside `out`, so this competitor cannot find the other entries.
+        let work = tempfile::Builder::new()
+            .prefix("cagematch-")
+            .tempdir()
+            .context("creating work directory")?;
+        let log = logs.join(format!("{label}.log"));
+        let _ = self.events.send(Event::Started {
+            index,
+            log: log.clone(),
+        });
+        let prompt = competitor_prompt(&self.task, &self.skills, agent.timeout_secs);
+        let limit = Duration::from_secs(agent.timeout_secs);
+        let finish = self
+            .run_agent(
+                &agent.name,
+                &agent.command,
+                &prompt,
+                work.path(),
+                &log,
+                Some(limit),
+            )
+            .unwrap_or_else(|e| {
+                // The log is where the user looks; record why the agent never ran.
+                let _ = fs::write(&log, format!("{e:#}\n"));
+                Finish::Failed
+            });
+        let _ = self.events.send(Event::Finished { index, finish });
+        let work = work.keep();
+        let dest = arena.join(&label);
+        // shortcut: rename fails across filesystems; copy recursively if temp and out ever differ.
+        fs::rename(&work, &dest).with_context(|| {
+            format!(
+                "moving {} to {} (work left in place)",
+                work.display(),
+                dest.display()
+            )
+        })?;
+        Ok(Entry {
+            label,
+            name: agent.name.clone(),
+            finish,
+        })
+    }
+
+    /// Run `command` in `dir`, sending stdout and stderr to `log`. Stops at `limit`,
+    /// if given, or on cancel. Whatever the agent left running in its process group
+    /// is killed. An `opencode` agent gets the LLM config as its project config.
+    fn run_agent(
+        &self,
+        name: &str,
+        command: &[String],
+        prompt: &str,
+        dir: &Path,
+        log: &Path,
+        limit: Option<Duration>,
+    ) -> Result<Finish> {
+        let args: Vec<String> = command
             .iter()
-            .find(|e| e.label == label)
-            .map(|e| e.name.clone())
-    });
-    Ok(Outcome {
-        entries,
-        winner,
-        verdict_path,
-    })
+            .map(|a| a.replace(PROMPT_PLACEHOLDER, prompt))
+            .collect();
+        let llm_config = (Path::new(&args[0]).file_name() == Some("opencode".as_ref()))
+            .then(|| dir.join(OPENCODE_CONFIG_FILE));
+        if let Some(path) = &llm_config {
+            fs::write(path, &self.llms).with_context(|| format!("writing {}", path.display()))?;
+        }
+        let out = File::create(log).with_context(|| format!("creating log {}", log.display()))?;
+        let err = out.try_clone().context("duplicating log handle")?;
+        let mut child = Command::new(&args[0])
+            .args(&args[1..])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            // Own process group, so background jobs the agent starts can be killed with it.
+            .process_group(0)
+            .spawn()
+            .with_context(|| format!("starting '{name}' ({})", args[0]))?;
+        let deadline = limit.map(|limit| Instant::now() + limit);
+        let finish = loop {
+            if let Some(status) = child.try_wait().context("waiting for agent")? {
+                break if status.success() {
+                    Finish::Completed
+                } else {
+                    Finish::Failed
+                };
+            }
+            if self.cancel.load(Ordering::Relaxed) {
+                break Finish::Cancelled;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                break Finish::TimedOut;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let pgid = libc::pid_t::try_from(child.id()).context("pid out of range")?;
+        // SAFETY: kill(2) takes plain integers and touches no memory. The negative pid
+        // names the group from process_group(0); a pgid is not reused while it has members.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        if matches!(finish, Finish::TimedOut | Finish::Cancelled) {
+            child.wait().context("reaping stopped agent")?;
+        }
+        if let Some(path) = &llm_config {
+            // Not part of the entry; a missing file just means the agent deleted it.
+            let _ = fs::remove_file(path);
+        }
+        Ok(finish)
+    }
 }
 
 #[cfg(test)]
@@ -400,32 +485,53 @@ mod tests {
     }
 
     #[test]
+    fn competitors_are_optional_in_config() {
+        let c = Config::parse("[judge]\nname = \"j\"\ncommand = [\"j\", \"{prompt}\"]").unwrap();
+        assert!(c.competitors.is_empty());
+    }
+
+    #[test]
     fn example_config_is_valid() {
         Config::parse(include_str!("../cagematch.example.toml")).unwrap();
     }
 
     #[test]
     fn default_llm_config_is_valid() {
-        load_llm_config(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/llms.json"))).unwrap();
+        let llms =
+            LlmConfig::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/llms.json"))).unwrap();
+        assert!(
+            llms.models
+                .iter()
+                .any(|m| m == "ollama-studio/qwen4:35b-a3b")
+        );
     }
 
     #[test]
     fn rejects_llm_config_without_providers() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("llms.json");
-        fs::write(&path, r#"{"provider": {}}"#).unwrap();
-        assert!(
-            load_llm_config(&path)
-                .unwrap_err()
-                .to_string()
-                .contains("providers")
+        let err = |text: &str| LlmConfig::parse(text.to_owned()).unwrap_err().to_string();
+        assert!(err(r#"{"provider": {}}"#).contains("providers"));
+        assert!(err("{").contains("JSON"));
+    }
+
+    #[test]
+    fn pool_adds_llm_models_not_already_in_config() {
+        let config = Config::parse(&GOOD.replace("name = \"b\"", "name = \"p/x\"")).unwrap();
+        let llms = LlmConfig::parse(
+            r#"{"providers": {"p": {"models": {"x": {}, "y": {}}}, "q": {}}}"#.to_owned(),
+        )
+        .unwrap();
+        assert_eq!(llms.models, ["p/x", "p/y"]);
+        let pool = config.pool(&llms);
+        let names: Vec<&str> = pool.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "p/x", "p/y"]);
+        assert_eq!(
+            pool[1].command,
+            ["b", "-p", "{prompt}"],
+            "config entry wins"
         );
-        fs::write(&path, "{").unwrap();
-        assert!(
-            load_llm_config(&path)
-                .unwrap_err()
-                .to_string()
-                .contains("JSON")
+        assert_eq!(
+            pool[2].command,
+            ["opencode", "run", "--auto", "--model", "p/y", "{prompt}"]
         );
     }
 
@@ -463,20 +569,6 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("empty command")
-        );
-        let single = r#"
-            [[competitors]]
-            name = "a"
-            command = ["a", "{prompt}"]
-            [judge]
-            name = "j"
-            command = ["j", "{prompt}"]
-        "#;
-        assert!(
-            Config::parse(single)
-                .unwrap_err()
-                .to_string()
-                .contains("two")
         );
         assert!(Config::parse(&format!("{GOOD}\nbogus = 1")).is_err());
     }

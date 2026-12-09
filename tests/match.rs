@@ -1,10 +1,30 @@
 //! End-to-end matches with shell scripts standing in for LLMs.
 
-use llm_cagematch::{Config, Finish, run_match};
+use llm_cagematch::{Config, Event, Finish, Match, Outcome};
 use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const LLMS: &str = r#"{"providers": {}}"#;
+
+/// Run a match with every configured competitor, ignoring progress events.
+fn play(config: &Config, llms: &str, task: &str, skills: &[String], out: &Path) -> Outcome {
+    Match {
+        competitors: config.competitors.clone(),
+        judge: config.judge.clone(),
+        llms: llms.to_owned(),
+        task: task.to_owned(),
+        skills: skills.to_vec(),
+        out: out.to_owned(),
+        events: mpsc::channel().0,
+        cancel: Arc::default(),
+    }
+    .run()
+    .unwrap()
+}
 
 #[test]
 fn runs_competitors_isolated_then_judges() {
@@ -26,7 +46,7 @@ fn runs_competitors_isolated_then_judges() {
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("run");
 
-    let outcome = run_match(&config, LLMS, "build a thing", &["hallmark".into()], &out).unwrap();
+    let outcome = play(&config, LLMS, "build a thing", &["hallmark".into()], &out);
 
     assert_eq!(outcome.winner.as_deref(), Some("alpha"));
     assert_eq!(outcome.entries[0].finish, Finish::Completed);
@@ -70,7 +90,7 @@ fn timed_out_competitor_is_stopped_and_its_partial_work_judged() {
     let out = tmp.path().join("run");
 
     let start = Instant::now();
-    let outcome = run_match(&config, LLMS, "task", &[], &out).unwrap();
+    let outcome = play(&config, LLMS, "task", &[], &out);
     assert!(
         start.elapsed() < Duration::from_secs(5),
         "took {:?}",
@@ -122,7 +142,7 @@ fn competitors_run_in_parallel() {
     let tmp = tempfile::tempdir().unwrap();
 
     let start = Instant::now();
-    let outcome = run_match(&config, LLMS, "task", &[], &tmp.path().join("run")).unwrap();
+    let outcome = play(&config, LLMS, "task", &[], &tmp.path().join("run"));
     // In series this would take at least 3s.
     assert!(
         start.elapsed() < Duration::from_millis(2500),
@@ -165,7 +185,7 @@ fn opencode_agents_get_llm_config_only_while_running() {
     let out = tmp.path().join("run");
     let llms = r#"{"providers": {"x": {}}}"#;
 
-    run_match(&config, llms, "task", &[], &out).unwrap();
+    play(&config, llms, "task", &[], &out);
 
     let entry = out.join("arena/entry-1");
     assert_eq!(fs::read_to_string(entry.join("seen.json")).unwrap(), llms);
@@ -178,4 +198,82 @@ fn opencode_agents_get_llm_config_only_while_running() {
         !other.contains("opencode.json"),
         "non-opencode agent got the config"
     );
+}
+
+#[test]
+fn cancel_stops_agents_and_ends_match_with_events() {
+    let config = Config::parse(
+        r#"
+        [[competitors]]
+        name = "a"
+        command = ["sh", "-c", "sleep 30", "{prompt}"]
+        [[competitors]]
+        name = "b"
+        command = ["sh", "-c", "sleep 30", "{prompt}"]
+        [judge]
+        name = "judge"
+        command = ["sh", "-c", "echo 'WINNER: entry-1'", "{prompt}"]
+        "#,
+    )
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (events, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let game = Match {
+        competitors: config.competitors.clone(),
+        judge: config.judge.clone(),
+        llms: LLMS.to_owned(),
+        task: "task".to_owned(),
+        skills: vec![],
+        out: tmp.path().join("run"),
+        events,
+        cancel: cancel.clone(),
+    };
+
+    let start = Instant::now();
+    let run = std::thread::spawn(move || game.run());
+    for _ in 0..2 {
+        assert!(matches!(rx.recv().unwrap(), Event::Started { .. }));
+    }
+    cancel.store(true, Ordering::Relaxed);
+    let err = run.join().unwrap().unwrap_err();
+
+    assert!(err.to_string().contains("cancelled"), "{err:#}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let finished: Vec<Event> = rx.try_iter().collect();
+    assert_eq!(finished.len(), 2, "no judge after cancel: {finished:?}");
+    assert!(finished.iter().all(|e| matches!(
+        e,
+        Event::Finished {
+            finish: Finish::Cancelled,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn match_needs_two_competitors() {
+    let config = Config::parse(
+        r#"
+        [[competitors]]
+        name = "a"
+        command = ["true", "{prompt}"]
+        [judge]
+        name = "judge"
+        command = ["true", "{prompt}"]
+        "#,
+    )
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let game = Match {
+        competitors: config.competitors.clone(),
+        judge: config.judge.clone(),
+        llms: LLMS.to_owned(),
+        task: "task".to_owned(),
+        skills: vec![],
+        out: tmp.path().join("run"),
+        events: mpsc::channel().0,
+        cancel: Arc::default(),
+    };
+    assert!(game.run().unwrap_err().to_string().contains("two"));
 }

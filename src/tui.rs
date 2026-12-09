@@ -1,0 +1,780 @@
+//! Terminal UI: pick models, edit the prompt, then watch the match as an
+//! accordion of models with a full-output overlay.
+
+use anyhow::Result;
+use llm_cagematch::{Competitor, Event as MatchEvent, Finish, Judge, Match, Outcome};
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
+use ratatui_textarea::TextArea;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Output lines shown under an expanded model.
+const TAIL_LINES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Models,
+    Prompt,
+}
+
+/// One accordion row: a competitor, or the judge as the last row.
+struct Row {
+    name: String,
+    /// Time limit in seconds; the judge has none.
+    limit: Option<u64>,
+    log: Option<PathBuf>,
+    started: Option<Instant>,
+    ended: Option<(Finish, Duration)>,
+    expanded: bool,
+}
+
+/// Scroll state of the full-output overlay; `follow` pins it to the end.
+struct Overlay {
+    scroll: usize,
+    follow: bool,
+}
+
+/// A started match.
+struct Run {
+    out: PathBuf,
+    rows: Vec<Row>,
+    events: Receiver<MatchEvent>,
+    cancel: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<Outcome>>>,
+    result: Option<Result<Outcome, String>>,
+    cursor: usize,
+    overlay: Option<Overlay>,
+}
+
+pub struct App {
+    pool: Vec<Competitor>,
+    picked: Vec<bool>,
+    cursor: usize,
+    focus: Focus,
+    prompt: TextArea<'static>,
+    judge: Judge,
+    llms: String,
+    ui_skills: Vec<String>,
+    use_ui_skills: bool,
+    out: Option<PathBuf>,
+    status: String,
+    run: Option<Run>,
+    pub quit: bool,
+}
+
+impl App {
+    pub fn new(
+        pool: Vec<Competitor>,
+        judge: Judge,
+        llms: String,
+        ui_skills: Vec<String>,
+        use_ui_skills: bool,
+        prompt: &str,
+        out: Option<PathBuf>,
+    ) -> Self {
+        let mut prompt = TextArea::new(prompt.lines().map(str::to_owned).collect());
+        prompt.set_cursor_line_style(Style::default());
+        Self {
+            picked: vec![false; pool.len()],
+            pool,
+            cursor: 0,
+            focus: Focus::Models,
+            prompt,
+            judge,
+            llms,
+            ui_skills,
+            use_ui_skills,
+            out,
+            status: String::new(),
+            run: None,
+            quit: false,
+        }
+    }
+
+    /// Handle one key press.
+    pub fn key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if let Some(run) = &mut self.run {
+            if run.key(key) {
+                self.quit = true;
+            }
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('r') {
+            if let Err(e) = self.start() {
+                self.status = format!("{e:#}");
+            }
+            return;
+        }
+        if key.code == KeyCode::Tab {
+            self.focus = match self.focus {
+                Focus::Models => Focus::Prompt,
+                Focus::Prompt => Focus::Models,
+            };
+            return;
+        }
+        match (self.focus, key.code) {
+            (Focus::Prompt, KeyCode::Esc) => self.focus = Focus::Models,
+            (Focus::Prompt, _) => {
+                self.prompt.input(key);
+            }
+            (_, KeyCode::Char('q')) => self.quit = true,
+            (_, KeyCode::Up | KeyCode::Char('k')) => self.cursor = self.cursor.saturating_sub(1),
+            (_, KeyCode::Down | KeyCode::Char('j')) => {
+                self.cursor = (self.cursor + 1).min(self.pool.len().saturating_sub(1));
+            }
+            (_, KeyCode::Char(' ')) => {
+                if let Some(p) = self.picked.get_mut(self.cursor) {
+                    *p = !*p;
+                }
+            }
+            (_, KeyCode::Char('u')) => self.use_ui_skills = !self.use_ui_skills,
+            _ => {}
+        }
+    }
+
+    /// Start the match with the picked models and the edited prompt.
+    fn start(&mut self) -> Result<()> {
+        let competitors: Vec<Competitor> = self
+            .pool
+            .iter()
+            .zip(&self.picked)
+            .filter(|(_, picked)| **picked)
+            .map(|(c, _)| c.clone())
+            .collect();
+        anyhow::ensure!(competitors.len() >= 2, "pick at least two models (Space)");
+        let task = self.prompt.lines().join("\n");
+        anyhow::ensure!(!task.trim().is_empty(), "the prompt is empty (Tab to edit)");
+        let out = match &self.out {
+            Some(out) => out.clone(),
+            None => {
+                let secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+                PathBuf::from("cagematch-runs").join(secs.to_string())
+            }
+        };
+        anyhow::ensure!(
+            !out.exists() || fs::read_dir(&out)?.next().is_none(),
+            "output directory {} is not empty",
+            out.display()
+        );
+
+        let mut rows: Vec<Row> = competitors
+            .iter()
+            .map(|c| Row::new(&c.name, Some(c.timeout_secs)))
+            .collect();
+        rows.push(Row::new(&format!("judge: {}", self.judge.name), None));
+        let (events, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let game = Match {
+            competitors,
+            judge: self.judge.clone(),
+            llms: self.llms.clone(),
+            task,
+            skills: if self.use_ui_skills {
+                self.ui_skills.clone()
+            } else {
+                vec![]
+            },
+            out: out.clone(),
+            events,
+            cancel: cancel.clone(),
+        };
+        self.run = Some(Run {
+            out,
+            rows,
+            events: rx,
+            cancel,
+            thread: Some(thread::spawn(move || game.run())),
+            result: None,
+            cursor: 0,
+            overlay: None,
+        });
+        Ok(())
+    }
+
+    /// Apply progress from the match thread.
+    pub fn tick(&mut self) {
+        if let Some(run) = &mut self.run {
+            run.tick();
+        }
+    }
+
+    /// Stop a running match and wait for its agents to be killed.
+    pub fn shutdown(&mut self) {
+        if let Some(run) = &mut self.run {
+            run.cancel.store(true, Ordering::Relaxed);
+            if let Some(thread) = run.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// One line for the terminal after the UI closes.
+    pub fn summary(&self) -> Option<String> {
+        let run = self.run.as_ref()?;
+        let result = match &run.result {
+            Some(Ok(o)) => match &o.winner {
+                Some(w) => format!("Winner: {w}"),
+                None => "Judge named no winner".to_owned(),
+            },
+            Some(Err(e)) => format!("Error: {e}"),
+            None => "Cancelled".to_owned(),
+        };
+        Some(format!("{result}\nResults: {}", run.out.display()))
+    }
+
+    pub fn render(&self, frame: &mut Frame) {
+        match &self.run {
+            Some(run) => run.render(frame),
+            None => self.render_setup(frame),
+        }
+    }
+
+    fn render_setup(&self, frame: &mut Frame) {
+        let [main, info, help] = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .areas(main);
+
+        let picked = self.picked.iter().filter(|p| **p).count();
+        let items: Vec<ListItem> = self
+            .pool
+            .iter()
+            .zip(&self.picked)
+            .map(|(c, p)| {
+                let mark = if *p { "[x]" } else { "[ ]" };
+                ListItem::new(format!("{mark} {}", c.name))
+            })
+            .collect();
+        let list = List::new(items)
+            .block(focus_block(
+                format!(" Models ({picked} picked) "),
+                self.focus == Focus::Models,
+            ))
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        let mut state = ListState::default().with_selected(Some(self.cursor));
+        frame.render_stateful_widget(list, left, &mut state);
+
+        let mut prompt = self.prompt.clone();
+        prompt.set_block(focus_block(
+            " Prompt ".to_owned(),
+            self.focus == Focus::Prompt,
+        ));
+        frame.render_widget(&prompt, right);
+
+        let skills = if self.use_ui_skills {
+            self.ui_skills.join(", ")
+        } else {
+            "off".to_owned()
+        };
+        let info_line = Line::from(vec![
+            format!("Judge: {}   UI skills: {skills}   ", self.judge.name).into(),
+            self.status.clone().red(),
+        ]);
+        frame.render_widget(Paragraph::new(info_line), info);
+        let keys = match self.focus {
+            Focus::Models => "Space pick  ↑↓ move  u UI skills  Tab prompt  Ctrl+R run  q quit",
+            Focus::Prompt => "Edit the prompt  Esc/Tab models  Ctrl+R run  Ctrl+C quit",
+        };
+        frame.render_widget(Paragraph::new(keys).dim(), help);
+    }
+}
+
+fn focus_block(title: String, focused: bool) -> Block<'static> {
+    let block = Block::bordered().title(title);
+    if focused {
+        block.border_style(Style::default().fg(Color::Cyan))
+    } else {
+        block
+    }
+}
+
+impl Row {
+    fn new(name: &str, limit: Option<u64>) -> Self {
+        Self {
+            name: name.to_owned(),
+            limit,
+            log: None,
+            started: None,
+            ended: None,
+            expanded: false,
+        }
+    }
+
+    fn status(&self) -> Span<'static> {
+        let secs = |d: Duration| d.as_secs();
+        match (self.started, self.ended) {
+            (_, Some((finish, took))) => match finish {
+                Finish::Completed => format!("completed {}s", secs(took)).green(),
+                Finish::Failed => format!("failed {}s", secs(took)).red(),
+                Finish::TimedOut => format!("timed out {}s", secs(took)).magenta(),
+                Finish::Cancelled => "cancelled".dark_gray(),
+            },
+            (Some(start), None) => match self.limit {
+                Some(limit) => format!("running {}s / {limit}s", secs(start.elapsed())).yellow(),
+                None => format!("judging {}s", secs(start.elapsed())).yellow(),
+            },
+            (None, None) => "waiting".dark_gray(),
+        }
+    }
+
+    /// The row's output so far, cleaned for display.
+    fn output(&self) -> Vec<String> {
+        self.log
+            .as_ref()
+            .and_then(|log| fs::read(log).ok())
+            // shortcut: rereads the whole log each frame; tail the file if logs grow to many MB.
+            .map(|bytes| clean_log(&String::from_utf8_lossy(&bytes)))
+            .unwrap_or_default()
+    }
+}
+
+impl Run {
+    /// Handle a key; returns true to quit.
+    fn key(&mut self, key: KeyEvent) -> bool {
+        if let Some(overlay) = &mut self.overlay {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.overlay = None,
+                KeyCode::Up | KeyCode::Char('k') => overlay.scroll_by(-1),
+                KeyCode::Down | KeyCode::Char('j') => overlay.scroll_by(1),
+                KeyCode::PageUp => overlay.scroll_by(-20),
+                KeyCode::PageDown => overlay.scroll_by(20),
+                KeyCode::Home | KeyCode::Char('g') => {
+                    *overlay = Overlay {
+                        scroll: 0,
+                        follow: false,
+                    }
+                }
+                KeyCode::End | KeyCode::Char('G') => overlay.follow = true,
+                _ => {}
+            }
+            return false;
+        }
+        let row = &mut self.rows[self.cursor];
+        match key.code {
+            KeyCode::Char('q') => return true,
+            KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.cursor = (self.cursor + 1).min(self.rows.len() - 1);
+            }
+            KeyCode::Char(' ') => row.expanded = !row.expanded,
+            KeyCode::Right | KeyCode::Char('l') => row.expanded = true,
+            KeyCode::Left | KeyCode::Char('h') => row.expanded = false,
+            KeyCode::Char('a') => {
+                let expand = !self.rows.iter().all(|r| r.expanded);
+                self.rows.iter_mut().for_each(|r| r.expanded = expand);
+            }
+            KeyCode::Enter => {
+                self.overlay = Some(Overlay {
+                    scroll: 0,
+                    follow: true,
+                })
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn tick(&mut self) {
+        let judge = self.rows.len() - 1;
+        for event in self.events.try_iter() {
+            match event {
+                MatchEvent::Started { index, log } => {
+                    self.rows[index].log = Some(log);
+                    self.rows[index].started = Some(Instant::now());
+                }
+                MatchEvent::Finished { index, finish } => {
+                    let row = &mut self.rows[index];
+                    row.ended =
+                        Some((finish, row.started.map(|s| s.elapsed()).unwrap_or_default()));
+                }
+                MatchEvent::Judging { log } => {
+                    self.rows[judge].log = Some(log);
+                    self.rows[judge].started = Some(Instant::now());
+                }
+            }
+        }
+        if self.thread.as_ref().is_some_and(|t| t.is_finished()) {
+            let result = match self.thread.take().map(JoinHandle::join) {
+                Some(Ok(result)) => result.map_err(|e| format!("{e:#}")),
+                _ => Err("match thread panicked".to_owned()),
+            };
+            let row = &mut self.rows[judge];
+            if let (Some(start), None) = (row.started, row.ended) {
+                let finish = if result.is_ok() {
+                    Finish::Completed
+                } else {
+                    Finish::Failed
+                };
+                row.ended = Some((finish, start.elapsed()));
+            }
+            self.result = Some(result);
+        }
+    }
+
+    fn render(&self, frame: &mut Frame) {
+        let [title, body, help] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+
+        let headline = match &self.result {
+            None => format!("Match running → {}", self.out.display()).yellow(),
+            Some(Ok(o)) => match &o.winner {
+                Some(w) => format!("Winner: {w}   → {}", self.out.display())
+                    .green()
+                    .bold(),
+                None => "Judge named no winner (Enter on the judge row)".yellow(),
+            },
+            Some(Err(e)) => format!("Error: {e}").red(),
+        };
+        frame.render_widget(Paragraph::new(headline), title);
+
+        let width = usize::from(body.width.saturating_sub(6)).max(1);
+        let mut lines: Vec<Line> = Vec::new();
+        let mut cursor_end = 0;
+        for (i, row) in self.rows.iter().enumerate() {
+            let arrow = if row.expanded { "▾" } else { "▸" };
+            let mut header = Line::from(vec![
+                format!("{arrow} {:<44} ", row.name).into(),
+                row.status(),
+            ]);
+            if i == self.cursor {
+                header = header.reversed();
+            }
+            lines.push(header);
+            if row.expanded {
+                let output = wrap(&row.output(), width);
+                let tail = &output[output.len().saturating_sub(TAIL_LINES)..];
+                if tail.is_empty() {
+                    lines.push("    │ (no output yet)".dark_gray().into());
+                }
+                lines.extend(tail.iter().map(|l| Line::from(format!("    │ {l}")).dim()));
+            }
+            if i == self.cursor {
+                cursor_end = lines.len();
+            }
+        }
+        let scroll = cursor_end.saturating_sub(usize::from(body.height));
+        frame.render_widget(
+            Paragraph::new(lines).scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+            body,
+        );
+
+        let keys = if self.overlay.is_some() {
+            "↑↓ PgUp PgDn scroll  Home/End top/follow  Esc close"
+        } else {
+            "↑↓ move  Space expand  a all  Enter full output  q quit (stops running models)"
+        };
+        frame.render_widget(Paragraph::new(keys).dim(), help);
+
+        if let Some(overlay) = &self.overlay {
+            self.render_overlay(frame, overlay, body);
+        }
+    }
+
+    fn render_overlay(&self, frame: &mut Frame, overlay: &Overlay, area: Rect) {
+        let row = &self.rows[self.cursor];
+        let area = area.inner(ratatui::layout::Margin::new(2, 1));
+        let inner_height = usize::from(area.height.saturating_sub(2));
+        let lines = wrap(
+            &row.output(),
+            usize::from(area.width.saturating_sub(2)).max(1),
+        );
+        let max_scroll = lines.len().saturating_sub(inner_height);
+        let scroll = if overlay.follow {
+            max_scroll
+        } else {
+            overlay.scroll.min(max_scroll)
+        };
+        let text: Vec<Line> = lines[scroll..]
+            .iter()
+            .take(inner_height)
+            .map(|l| Line::from(l.as_str()))
+            .collect();
+        let block = Block::bordered()
+            .title(format!(" {} ", row.name))
+            .title_bottom(format!(
+                " {}/{} ",
+                (scroll + inner_height).min(lines.len()),
+                lines.len()
+            ))
+            .border_style(Style::default().fg(Color::Cyan));
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(text).block(block), area);
+    }
+}
+
+impl Overlay {
+    fn scroll_by(&mut self, delta: isize) {
+        // Leaving follow mode starts from the end, where the view was.
+        if self.follow {
+            self.scroll = usize::MAX / 2;
+            self.follow = false;
+        }
+        self.scroll = self.scroll.saturating_add_signed(delta);
+    }
+}
+
+/// Log text as display lines: ANSI escapes removed, carriage-return redraws
+/// collapsed to their final state, tabs expanded.
+pub fn clean_log(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| {
+            let line = line.rsplit('\r').find(|s| !s.is_empty()).unwrap_or("");
+            let mut out = String::with_capacity(line.len());
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\x1b' => match chars.next() {
+                        // CSI: parameters, then one final byte in @..=~.
+                        Some('[') => {
+                            for c in chars.by_ref() {
+                                if ('@'..='~').contains(&c) {
+                                    break;
+                                }
+                            }
+                        }
+                        // OSC: ends at BEL or ESC \.
+                        Some(']') => {
+                            for c in chars.by_ref() {
+                                if c == '\x07' || c == '\\' {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    '\t' => out.push_str("    "),
+                    c if c.is_control() => {}
+                    c => out.push(c),
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// Break lines into chunks of at most `width` characters.
+// shortcut: counts chars, not display cells; wide CJK/emoji lines can overflow by a few cells.
+pub fn wrap(lines: &[String], width: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            out.push(String::new());
+        }
+        out.extend(chars.chunks(width).map(|c| c.iter().collect()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyEvent;
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn ctrl(app: &mut App, c: char) {
+        app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    fn screen(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn sh(name: &str, script: &str) -> Competitor {
+        Competitor {
+            name: name.to_owned(),
+            command: vec!["sh".into(), "-c".into(), script.into(), "{prompt}".into()],
+            timeout_secs: 60,
+        }
+    }
+
+    fn app(pool: Vec<Competitor>, judge_script: &str, out: PathBuf) -> App {
+        let judge = Judge {
+            name: "judge".to_owned(),
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                judge_script.into(),
+                "{prompt}".into(),
+            ],
+        };
+        App::new(
+            pool,
+            judge,
+            "{}".into(),
+            vec!["hallmark".into()],
+            false,
+            "do it",
+            Some(out),
+        )
+    }
+
+    fn wait_done(app: &mut App) {
+        let start = Instant::now();
+        while app.run.as_ref().is_none_or(|r| r.result.is_none()) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "match never finished"
+            );
+            app.tick();
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn clean_log_strips_escapes_and_redraws() {
+        let log = "\x1b[91m\x1b[1mError: \x1b[0mbad\nspin 1\rspin 2\r\n\x1b]0;title\x07ok\ta";
+        assert_eq!(clean_log(log), ["Error: bad", "spin 2", "ok    a"]);
+    }
+
+    #[test]
+    fn wrap_splits_long_lines_and_keeps_blank_ones() {
+        let lines = ["abcdef".to_owned(), String::new(), "xy".to_owned()];
+        assert_eq!(wrap(&lines, 4), ["abcd", "ef", "", "xy"]);
+    }
+
+    #[test]
+    fn setup_picks_models_edits_prompt_and_validates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app(
+            vec![sh("alpha", "true"), sh("beta", "true"), sh("gamma", "true")],
+            "true",
+            tmp.path().join("run"),
+        );
+        let s = screen(&app);
+        assert!(s.contains("[ ] alpha") && s.contains("[ ] gamma") && s.contains("do it"));
+
+        press(&mut app, KeyCode::Char(' '));
+        ctrl(&mut app, 'r');
+        assert!(app.run.is_none());
+        assert!(screen(&app).contains("pick at least two models"));
+
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.picked, [true, false, true]);
+        press(&mut app, KeyCode::Char('u'));
+        assert!(screen(&app).contains("UI skills: hallmark"));
+
+        // Typing in the prompt pane does not toggle models.
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Char('!'));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.prompt.lines(), ["do it! "]);
+        assert_eq!(app.picked, [true, false, true]);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.focus, Focus::Models);
+    }
+
+    #[test]
+    fn match_shows_progress_accordion_and_overlay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app(
+            vec![
+                sh(
+                    "alpha",
+                    "echo alpha says hi; printf '%s' \"$0\" > prompt.txt",
+                ),
+                sh("beta", "echo beta fails; exit 1"),
+            ],
+            "echo verdict text; echo 'WINNER: entry-1'",
+            tmp.path().join("run"),
+        );
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        ctrl(&mut app, 'r');
+        assert!(app.run.is_some(), "{}", app.status);
+        assert!(screen(&app).contains("Match running"));
+
+        wait_done(&mut app);
+        let s = screen(&app);
+        assert!(s.contains("Winner: alpha"), "{s}");
+        assert!(s.contains("completed") && s.contains("failed"), "{s}");
+        assert!(!s.contains("alpha says hi"), "collapsed rows hide output");
+
+        press(&mut app, KeyCode::Char('a'));
+        let s = screen(&app);
+        assert!(
+            s.contains("alpha says hi") && s.contains("beta fails"),
+            "{s}"
+        );
+        assert!(
+            s.contains("WINNER: entry-1"),
+            "judge row shows the verdict: {s}"
+        );
+
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&app).contains("beta fails"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.run.as_ref().unwrap().overlay.is_none());
+
+        let prompt = fs::read_to_string(tmp.path().join("run/arena/entry-1/prompt.txt")).unwrap();
+        assert!(prompt.starts_with("do it"));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.quit);
+        assert!(app.summary().unwrap().contains("Winner: alpha"));
+    }
+
+    #[test]
+    fn quitting_a_running_match_stops_its_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app(
+            vec![sh("a", "sleep 30"), sh("b", "sleep 30")],
+            "true",
+            tmp.path().join("run"),
+        );
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        ctrl(&mut app, 'r');
+        thread::sleep(Duration::from_millis(300));
+        app.tick();
+        assert!(screen(&app).contains("running 0s / 60s"));
+
+        let start = Instant::now();
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.quit);
+        app.shutdown();
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}

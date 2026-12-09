@@ -1,17 +1,20 @@
+mod tui;
+
 use anyhow::{Context, Result};
 use clap::Parser;
-use llm_cagematch::{Config, Finish, load_llm_config, run_match};
+use llm_cagematch::{Config, LlmConfig};
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Pit LLM agents against each other on one task and let a judge LLM pick the winner.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// File holding the task prompt.
-    prompt_file: PathBuf,
-    /// Config file listing competitors and the judge.
+    /// File holding the task prompt; it can be edited in the UI.
+    prompt_file: Option<PathBuf>,
+    /// Config file with the judge and any extra competitors.
     #[arg(short, long, default_value = "cagematch.toml")]
     config: PathBuf,
     /// LLM server config: an opencode config file in JSON.
@@ -20,7 +23,7 @@ struct Cli {
     /// Output directory [default: cagematch-runs/<unix-time>].
     #[arg(short, long)]
     out: Option<PathBuf>,
-    /// The task is a UI task: tell competitors to use the config's ui_skills.
+    /// Start with UI skills on (toggle with `u` in the UI).
     #[arg(long)]
     ui: bool,
 }
@@ -28,42 +31,40 @@ struct Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
-    let llms = load_llm_config(&cli.llms)?;
-    let task = fs::read_to_string(&cli.prompt_file)
-        .with_context(|| format!("reading prompt {}", cli.prompt_file.display()))?;
-    anyhow::ensure!(!task.trim().is_empty(), "prompt file is empty");
-    let out = match cli.out {
-        Some(out) => out,
-        None => {
-            let secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            PathBuf::from("cagematch-runs").join(secs.to_string())
-        }
+    let llms = LlmConfig::load(&cli.llms)?;
+    let prompt = match &cli.prompt_file {
+        Some(path) => fs::read_to_string(path)
+            .with_context(|| format!("reading prompt {}", path.display()))?,
+        None => String::new(),
     };
-    anyhow::ensure!(
-        !out.exists() || fs::read_dir(&out)?.next().is_none(),
-        "output directory {} is not empty",
-        out.display()
+    let mut app = tui::App::new(
+        config.pool(&llms),
+        config.judge,
+        llms.text,
+        config.ui_skills,
+        cli.ui,
+        &prompt,
+        cli.out,
     );
-    let skills = if cli.ui {
-        config.ui_skills.as_slice()
-    } else {
-        &[]
-    };
 
-    let outcome = run_match(&config, &llms, &task, skills, &out)?;
-
-    for e in &outcome.entries {
-        let status = match e.finish {
-            Finish::Completed => "completed",
-            Finish::Failed => "failed; judged as is",
-            Finish::TimedOut => "timed out; partial work judged",
-        };
-        println!("{}  {}  ({status})", e.label, e.name);
+    let mut terminal = ratatui::init();
+    let result = (|| -> Result<()> {
+        while !app.quit {
+            app.tick();
+            terminal.draw(|frame| app.render(frame))?;
+            if event::poll(Duration::from_millis(200))?
+                && let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                app.key(key);
+            }
+        }
+        Ok(())
+    })();
+    app.shutdown();
+    ratatui::restore();
+    if let Some(summary) = app.summary() {
+        println!("{summary}");
     }
-    match &outcome.winner {
-        Some(name) => println!("Winner: {name}"),
-        None => println!("Judge named no winner"),
-    }
-    println!("Verdict: {}", outcome.verdict_path.display());
-    Ok(())
+    result
 }
