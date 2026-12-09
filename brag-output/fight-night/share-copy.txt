@@ -1,0 +1,1 @@
+Three local models, one prompt, one judge who doesn't know who's who. qwen4:35b-a3b took the belt: finished in 26 seconds, scored 9/10. This is llm-cagematch, now a live TUI.
