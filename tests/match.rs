@@ -47,8 +47,8 @@ fn runs_competitors_isolated_then_judges() {
 
 #[test]
 fn timed_out_competitor_is_stopped_and_its_partial_work_judged() {
-    // "slow" writes partial work, then would write late.txt from a child after 2s
-    // if the kill missed its process group.
+    // "slow" writes partial work and times out; "fast" exits at once. Each leaves a
+    // background child that would write late.txt after 2s if it were not killed.
     let config = Config::parse(
         r#"
         [[competitors]]
@@ -57,7 +57,7 @@ fn timed_out_competitor_is_stopped_and_its_partial_work_judged() {
         command = ["sh", "-c", "echo draft > partial.txt; (sleep 2; touch late.txt) & sleep 30", "{prompt}"]
         [[competitors]]
         name = "fast"
-        command = ["sh", "-c", "true", "{prompt}"]
+        command = ["sh", "-c", "(sleep 2; touch late.txt) & exit 0", "{prompt}"]
         [judge]
         name = "judge"
         command = ["sh", "-c", "cat entry-1/partial.txt; echo 'WINNER: entry-1'", "{prompt}"]
@@ -89,7 +89,11 @@ fn timed_out_competitor_is_stopped_and_its_partial_work_judged() {
     std::thread::sleep(Duration::from_millis(2500));
     assert!(
         !out.join("arena/entry-1/late.txt").exists(),
-        "child survived the kill"
+        "child of timed-out agent survived"
+    );
+    assert!(
+        !out.join("arena/entry-2/late.txt").exists(),
+        "child of finished agent survived"
     );
 }
 

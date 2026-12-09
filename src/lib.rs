@@ -178,8 +178,8 @@ pub fn parse_winner(verdict: &str) -> Option<&str> {
         .filter(|label| !label.is_empty())
 }
 
-/// Run `command` in `dir`, sending stdout and stderr to `log`. With a `limit`,
-/// the command's whole process group is killed when the limit passes.
+/// Run `command` in `dir`, sending stdout and stderr to `log`. Stops at `limit`,
+/// if given. Whatever the agent left running in its process group is killed.
 fn run_agent(
     name: &str,
     command: &[String],
@@ -200,33 +200,32 @@ fn run_agent(
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
-        // Own process group, so a timeout also kills the agent's subprocesses.
+        // Own process group, so background jobs the agent starts can be killed with it.
         .process_group(0)
         .spawn()
         .with_context(|| format!("starting '{name}' ({})", args[0]))?;
-    let finished = |status: std::process::ExitStatus| {
-        if status.success() {
-            Finish::Completed
-        } else {
-            Finish::Failed
-        }
-    };
-    let Some(limit) = limit else {
-        return Ok(finished(child.wait().context("waiting for agent")?));
-    };
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
+    let deadline = limit.map(|limit| Instant::now() + limit);
+    let finish = loop {
         if let Some(status) = child.try_wait().context("waiting for agent")? {
-            return Ok(finished(status));
+            break if status.success() {
+                Finish::Completed
+            } else {
+                Finish::Failed
+            };
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break Finish::TimedOut;
         }
         thread::sleep(Duration::from_millis(100));
-    }
+    };
     let pgid = libc::pid_t::try_from(child.id()).context("pid out of range")?;
-    // SAFETY: kill(2) takes plain integers and touches no memory; the negative pid
-    // names the group created by process_group(0), whose leader we have not reaped.
+    // SAFETY: kill(2) takes plain integers and touches no memory. The negative pid
+    // names the group from process_group(0); a pgid is not reused while it has members.
     unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    child.wait().context("reaping timed-out agent")?;
-    Ok(Finish::TimedOut)
+    if finish == Finish::TimedOut {
+        child.wait().context("reaping timed-out agent")?;
+    }
+    Ok(finish)
 }
 
 /// Run one competitor in a fresh work dir, then move that dir to `arena/<label>`.
