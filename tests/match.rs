@@ -46,3 +46,40 @@ fn runs_competitors_isolated_then_judges() {
     assert!(!verdict.contains("alpha"), "judge must not see model names");
     assert!(out.join("logs/entry-2.log").exists());
 }
+
+#[test]
+fn kills_agent_and_its_children_after_timeout() {
+    // The background subshell would write late.txt after 2s if it survived the kill.
+    let config = Config::parse(
+        r#"
+        [[competitors]]
+        name = "slow"
+        timeout_secs = 1
+        command = ["sh", "-c", "(sleep 2; touch late.txt) & sleep 30", "{prompt}"]
+        [[competitors]]
+        name = "fast"
+        command = ["sh", "-c", "true", "{prompt}"]
+        [judge]
+        name = "judge"
+        command = ["sh", "-c", "echo 'WINNER: entry-2'", "{prompt}"]
+        "#,
+    )
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("run");
+
+    let start = std::time::Instant::now();
+    let outcome = run_match(&config, "task", &[], &out).unwrap();
+    assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+    assert!(
+        !outcome.entries[0].succeeded,
+        "timed-out agent counts as failed"
+    );
+    assert_eq!(outcome.winner.as_deref(), Some("fast"));
+
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    assert!(
+        !out.join("arena/entry-1/late.txt").exists(),
+        "child survived the kill"
+    );
+}

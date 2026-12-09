@@ -10,8 +10,11 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs::{self, File};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Placeholder in a command's arguments that is replaced by the prompt text.
 pub const PROMPT_PLACEHOLDER: &str = "{prompt}";
@@ -23,6 +26,13 @@ pub struct Agent {
     pub name: String,
     /// Program and arguments; one argument must contain `{prompt}`.
     pub command: Vec<String>,
+    /// Seconds the agent may run before it is killed.
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_timeout_secs() -> u64 {
+    300
 }
 
 /// Contents of the TOML config file.
@@ -70,6 +80,11 @@ impl Config {
             ensure!(
                 agent.command.iter().any(|a| a.contains(PROMPT_PLACEHOLDER)),
                 "agent '{}' command has no {PROMPT_PLACEHOLDER} argument",
+                agent.name
+            );
+            ensure!(
+                agent.timeout_secs > 0,
+                "agent '{}' timeout_secs must be positive",
                 agent.name
             );
         }
@@ -145,7 +160,8 @@ pub fn parse_winner(verdict: &str) -> Option<&str> {
         .filter(|label| !label.is_empty())
 }
 
-/// Run `agent` in `dir`, sending stdout and stderr to `log`. Returns whether it exited 0.
+/// Run `agent` in `dir`, sending stdout and stderr to `log`. Returns whether it
+/// exited 0 within its time limit; on timeout its whole process group is killed.
 fn run_agent(agent: &Agent, prompt: &str, dir: &Path, log: &Path) -> Result<bool> {
     let args: Vec<String> = agent
         .command
@@ -154,15 +170,33 @@ fn run_agent(agent: &Agent, prompt: &str, dir: &Path, log: &Path) -> Result<bool
         .collect();
     let out = File::create(log).with_context(|| format!("creating log {}", log.display()))?;
     let err = out.try_clone().context("duplicating log handle")?;
-    let status = Command::new(&args[0])
+    let mut child = Command::new(&args[0])
         .args(&args[1..])
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
-        .status()
+        // Own process group, so a timeout also kills the agent's subprocesses.
+        .process_group(0)
+        .spawn()
         .with_context(|| format!("starting '{}' ({})", agent.name, args[0]))?;
-    Ok(status.success())
+    let deadline = Instant::now() + Duration::from_secs(agent.timeout_secs);
+    loop {
+        if let Some(status) = child.try_wait().context("waiting for agent")? {
+            return Ok(status.success());
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let pgid = libc::pid_t::try_from(child.id()).context("pid out of range")?;
+    // SAFETY: kill(2) takes plain integers and touches no memory; the negative pid
+    // names the group created by process_group(0), whose leader we have not reaped.
+    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    child.wait().context("reaping timed-out agent")?;
+    eprintln!("'{}' timed out after {}s", agent.name, agent.timeout_secs);
+    Ok(false)
 }
 
 /// Run every competitor in series, then the judge. All output goes under `out`.
@@ -263,6 +297,7 @@ mod tests {
         let c = Config::parse(GOOD).unwrap();
         assert_eq!(c.competitors.len(), 2);
         assert_eq!(c.ui_skills, ["hallmark"]);
+        assert_eq!(c.judge.timeout_secs, 300);
     }
 
     #[test]
@@ -272,6 +307,13 @@ mod tests {
 
     #[test]
     fn rejects_bad_configs() {
+        let zero = GOOD.replace("name = \"j\"", "name = \"j\"\ntimeout_secs = 0");
+        assert!(
+            Config::parse(&zero)
+                .unwrap_err()
+                .to_string()
+                .contains("timeout")
+        );
         let one = GOOD.replacen("name = \"b\"", "name = \"a\"", 1);
         assert!(
             Config::parse(&one)

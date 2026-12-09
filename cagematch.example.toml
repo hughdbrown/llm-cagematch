@@ -5,6 +5,8 @@
 # Skills competitors are told to use when run with --ui (default shown).
 ui_skills = ["hallmark"]
 
+# Every agent may set timeout_secs (default 300); it is killed when time runs out.
+
 [[competitors]]
 name = "claude-opus"
 command = ["claude", "-p", "--dangerously-skip-permissions", "--model", "opus", "{prompt}"]
@@ -20,4 +22,5 @@ command = ["opencode", "run", "--auto", "--model", "ollama/qwen3-coder", "{promp
 # The judge runs inside the arena directory holding entry-1..N.
 [judge]
 name = "claude-judge"
+timeout_secs = 600
 command = ["claude", "-p", "--model", "opus", "--allowedTools", "Read,Glob,Grep,Bash", "{prompt}"]
