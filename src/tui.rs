@@ -825,17 +825,12 @@ mod tests {
     }
 
     /// Stand-in agents answer the preflight question, then run `script` for the match.
-    const ANSWER: &str = "case \"$0\" in *capital*) echo Paris; exit 0;; esac; ";
+    const ANSWER: &str = "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; ";
 
     fn sh(name: &str, script: &str) -> Competitor {
         Competitor {
             name: name.to_owned(),
-            command: vec![
-                "sh".into(),
-                "-c".into(),
-                format!("{ANSWER}{script}"),
-                "{prompt}".into(),
-            ],
+            command: vec!["sh".into(), "-c".into(), format!("{ANSWER}{script}")],
             timeout_secs: 60,
         }
     }
@@ -843,12 +838,7 @@ mod tests {
     fn app(pool: Vec<Competitor>, judge_script: &str, out: PathBuf) -> App {
         let judge = Judge {
             name: "judge".to_owned(),
-            command: vec![
-                "sh".into(),
-                "-c".into(),
-                format!("{ANSWER}{judge_script}"),
-                "{prompt}".into(),
-            ],
+            command: vec!["sh".into(), "-c".into(), format!("{ANSWER}{judge_script}")],
         };
         App::new(
             pool,
@@ -940,9 +930,7 @@ mod tests {
         // Same program and model, other flags: still the same model.
         app.judge = Judge {
             name: "my-judge".to_owned(),
-            command: ["opencode", "run", "-m", "p/y", "{prompt}"]
-                .map(str::to_owned)
-                .to_vec(),
+            command: ["opencode", "run", "-m", "p/y"].map(str::to_owned).to_vec(),
         };
         assert!(screen(&app).contains("my-judge"));
         assert!(model_line(&app, "p/y").contains("JUDGE"));
@@ -990,7 +978,7 @@ mod tests {
             vec![
                 sh(
                     "alpha",
-                    "echo alpha says hi; printf '%s' \"$0\" > prompt.txt",
+                    "echo alpha says hi; printf '%s' \"$p\" > prompt.txt",
                 ),
                 sh("beta", "echo beta fails; exit 1"),
             ],
@@ -1039,12 +1027,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let wrong = Competitor {
             name: "wrong".to_owned(),
-            command: vec![
-                "sh".into(),
-                "-c".into(),
-                "echo London".into(),
-                "{prompt}".into(),
-            ],
+            command: vec!["sh".into(), "-c".into(), "echo London".into()],
             timeout_secs: 60,
         };
         let mut app = app(

@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -30,8 +30,8 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Placeholder in a command's arguments that is replaced by the prompt text.
-pub const PROMPT_PLACEHOLDER: &str = "{prompt}";
+/// Placeholder older configs put in commands; prompts now arrive on stdin.
+const PROMPT_PLACEHOLDER: &str = "{prompt}";
 
 /// File name opencode reads as project config from its working directory.
 const OPENCODE_CONFIG_FILE: &str = "opencode.json";
@@ -50,7 +50,7 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(3);
 #[serde(deny_unknown_fields)]
 pub struct Competitor {
     pub name: String,
-    /// Program and arguments; one argument must contain `{prompt}`.
+    /// Program and arguments; the prompt arrives on stdin.
     pub command: Vec<String>,
     /// Seconds the competitor may work before it is stopped and its partial work judged.
     #[serde(default = "default_timeout_secs")]
@@ -64,14 +64,7 @@ fn default_timeout_secs() -> u64 {
 impl Competitor {
     /// A competitor that runs `model` (`provider/model` from the LLM config) in opencode.
     pub fn opencode(model: &str) -> Self {
-        let command = [
-            "opencode",
-            "run",
-            "--auto",
-            "--model",
-            model,
-            PROMPT_PLACEHOLDER,
-        ];
+        let command = ["opencode", "run", "--auto", "--model", model];
         Self {
             name: model.to_owned(),
             command: command.map(str::to_owned).to_vec(),
@@ -85,7 +78,7 @@ impl Competitor {
 #[serde(deny_unknown_fields)]
 pub struct Judge {
     pub name: String,
-    /// Program and arguments; one argument must contain `{prompt}`.
+    /// Program and arguments; the prompt arrives on stdin.
     pub command: Vec<String>,
 }
 
@@ -122,8 +115,8 @@ fn check_agent(name: &str, command: &[String]) -> Result<()> {
     ensure!(!name.trim().is_empty(), "agent name must not be empty");
     ensure!(!command.is_empty(), "agent '{name}' has an empty command");
     ensure!(
-        command.iter().any(|a| a.contains(PROMPT_PLACEHOLDER)),
-        "agent '{name}' command has no {PROMPT_PLACEHOLDER} argument"
+        !command.iter().any(|a| a.contains(PROMPT_PLACEHOLDER)),
+        "agent '{name}' command contains {PROMPT_PLACEHOLDER}; remove it, the prompt is now sent on stdin"
     );
     Ok(())
 }
@@ -722,7 +715,7 @@ impl Match {
         })
     }
 
-    /// Run `command` in `dir`, sending stdout and stderr to `log`. Stops at `limit`,
+    /// Run `command` in `dir` with `prompt` on stdin, sending stdout and stderr to `log`. Stops at `limit`,
     /// if given, or on cancel. Whatever the agent left running in its process group
     /// is killed. An `opencode` agent gets the LLM config as its project config.
     fn run_agent(
@@ -734,11 +727,13 @@ impl Match {
         log: &Path,
         limit: Option<Duration>,
     ) -> Result<Finish> {
-        let args: Vec<String> = command
-            .iter()
-            .map(|a| a.replace(PROMPT_PLACEHOLDER, prompt))
-            .collect();
-        let llm_config = (Path::new(&args[0]).file_name() == Some("opencode".as_ref()))
+        // A file on stdin, not an argument: agents parse an argument starting with `-` as an option.
+        let mut prompt_file = tempfile::tempfile().context("creating prompt file")?;
+        prompt_file
+            .write_all(prompt.as_bytes())
+            .and_then(|()| prompt_file.rewind())
+            .context("writing prompt file")?;
+        let llm_config = (Path::new(&command[0]).file_name() == Some("opencode".as_ref()))
             .then(|| dir.join(OPENCODE_CONFIG_FILE));
         if let Some(path) = &llm_config {
             fs::write(path, &self.llms.text)
@@ -746,16 +741,16 @@ impl Match {
         }
         let out = File::create(log).with_context(|| format!("creating log {}", log.display()))?;
         let err = out.try_clone().context("duplicating log handle")?;
-        let mut child = Command::new(&args[0])
-            .args(&args[1..])
+        let mut child = Command::new(&command[0])
+            .args(&command[1..])
             .current_dir(dir)
-            .stdin(Stdio::null())
+            .stdin(prompt_file)
             .stdout(out)
             .stderr(err)
             // Own process group, so background jobs the agent starts can be killed with it.
             .process_group(0)
             .spawn()
-            .with_context(|| format!("starting '{name}' ({})", args[0]))?;
+            .with_context(|| format!("starting '{name}' ({})", command[0]))?;
         let deadline = limit.map(|limit| Instant::now() + limit);
         let finish = loop {
             if let Some(status) = child.try_wait().context("waiting for agent")? {
@@ -795,24 +790,24 @@ mod tests {
     const GOOD: &str = r#"
         [[competitors]]
         name = "a"
-        command = ["a", "{prompt}"]
+        command = ["a"]
         [[competitors]]
         name = "b"
-        command = ["b", "-p", "{prompt}"]
+        command = ["b", "-p"]
         [judge]
         name = "j"
-        command = ["j", "{prompt}"]
+        command = ["j"]
     "#;
 
     #[test]
     fn same_model_ignores_other_options_but_needs_a_model() {
         let cmd = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
-        let opus = cmd("claude -p --model opus {prompt}");
-        assert!(same_model(&opus, &cmd("claude --model opus -x {prompt}")));
-        assert!(!same_model(&opus, &cmd("claude --model sonnet {prompt}")));
-        assert!(!same_model(&opus, &cmd("other --model opus {prompt}")));
-        assert!(same_model(&cmd("codex {prompt}"), &cmd("codex {prompt}")));
-        assert!(!same_model(&cmd("sh a {prompt}"), &cmd("sh b {prompt}")));
+        let opus = cmd("claude -p --model opus");
+        assert!(same_model(&opus, &cmd("claude --model opus -x")));
+        assert!(!same_model(&opus, &cmd("claude --model sonnet")));
+        assert!(!same_model(&opus, &cmd("other --model opus")));
+        assert!(same_model(&cmd("codex"), &cmd("codex")));
+        assert!(!same_model(&cmd("sh a"), &cmd("sh b")));
     }
 
     #[test]
@@ -825,7 +820,7 @@ mod tests {
 
     #[test]
     fn competitors_are_optional_in_config() {
-        let c = Config::parse("[judge]\nname = \"j\"\ncommand = [\"j\", \"{prompt}\"]").unwrap();
+        let c = Config::parse("[judge]\nname = \"j\"\ncommand = [\"j\"]").unwrap();
         assert!(c.competitors.is_empty());
     }
 
@@ -863,14 +858,10 @@ mod tests {
         let pool = config.pool(&llms);
         let names: Vec<&str> = pool.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["a", "p/x", "p/y"]);
-        assert_eq!(
-            pool[1].command,
-            ["b", "-p", "{prompt}"],
-            "config entry wins"
-        );
+        assert_eq!(pool[1].command, ["b", "-p"], "config entry wins");
         assert_eq!(
             pool[2].command,
-            ["opencode", "run", "--auto", "--model", "p/y", "{prompt}"]
+            ["opencode", "run", "--auto", "--model", "p/y"]
         );
     }
 
@@ -905,17 +896,14 @@ mod tests {
         )
         .unwrap();
         let cmd = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        let server = llms.endpoint(&cmd(&["opencode", "run", "--model", "p/x", "{prompt}"]));
+        let server = llms.endpoint(&cmd(&["opencode", "run", "--model", "p/x"]));
         assert_eq!(
             server.map(|s| (s.host.as_str(), s.port)),
             Some(("h", Some(9)))
         );
+        assert!(llms.endpoint(&cmd(&["opencode", "-m", "q/y"])).is_none());
         assert!(
-            llms.endpoint(&cmd(&["opencode", "-m", "q/y", "{prompt}"]))
-                .is_none()
-        );
-        assert!(
-            llms.endpoint(&cmd(&["claude", "--model", "opus", "{prompt}"]))
+            llms.endpoint(&cmd(&["claude", "--model", "opus"]))
                 .is_none()
         );
     }
@@ -1018,14 +1006,14 @@ mod tests {
                 .to_string()
                 .contains("duplicate")
         );
-        let no_placeholder = GOOD.replace("[\"j\", \"{prompt}\"]", "[\"j\"]");
+        let old_placeholder = GOOD.replace("[\"j\"]", "[\"j\", \"{prompt}\"]");
         assert!(
-            Config::parse(&no_placeholder)
+            Config::parse(&old_placeholder)
                 .unwrap_err()
                 .to_string()
-                .contains("{prompt}")
+                .contains("sent on stdin")
         );
-        let empty = GOOD.replace("[\"a\", \"{prompt}\"]", "[]");
+        let empty = GOOD.replace("[\"a\"]", "[]");
         assert!(
             Config::parse(&empty)
                 .unwrap_err()

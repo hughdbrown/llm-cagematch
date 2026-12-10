@@ -33,20 +33,20 @@ fn runs_competitors_isolated_then_judges() {
         r#"
         [[competitors]]
         name = "alpha"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; pwd > cwd.txt; printf '%s' \"$0\" > prompt.txt", "{prompt}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; pwd > cwd.txt; printf '%s' \"$p\" > prompt.txt"]
         [[competitors]]
         name = "beta"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; pwd > cwd.txt; exit 3", "{prompt}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; pwd > cwd.txt; exit 3"]
         [judge]
         name = "judge"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; ls; echo 'WINNER: entry-1'", "{prompt}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; ls; echo 'WINNER: entry-1'"]
         "#,
     )
     .unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("run");
 
-    let outcome = play(&config, LLMS, "build a thing", &["hallmark".into()], &out);
+    let outcome = play(&config, LLMS, "- build a thing", &["hallmark".into()], &out);
 
     assert_eq!(outcome.winner.as_deref(), Some("alpha"));
     assert_eq!(outcome.entries[0].finish, Finish::Completed);
@@ -60,7 +60,7 @@ fn runs_competitors_isolated_then_judges() {
         );
     }
     let prompt = fs::read_to_string(arena.join("entry-1/prompt.txt")).unwrap();
-    assert!(prompt.starts_with("build a thing") && prompt.contains("hallmark"));
+    assert!(prompt.starts_with("- build a thing") && prompt.contains("hallmark"));
     let verdict = fs::read_to_string(&outcome.verdict_path).unwrap();
     assert!(verdict.contains("entry-1") && verdict.contains("entry-2"));
     assert!(!verdict.contains("alpha"), "judge must not see model names");
@@ -76,13 +76,13 @@ fn timed_out_competitor_is_stopped_and_its_partial_work_judged() {
         [[competitors]]
         name = "slow"
         timeout_secs = 1
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; echo draft > partial.txt; (sleep 2; touch late.txt) & sleep 30", "{prompt}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; echo draft > partial.txt; (sleep 2; touch late.txt) & sleep 30"]
         [[competitors]]
         name = "fast"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; (sleep 2; touch late.txt) & exit 0", "{prompt}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; (sleep 2; touch late.txt) & exit 0"]
         [judge]
         name = "judge"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; cat entry-1/partial.txt; echo 'WINNER: entry-1'", "{prompt}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; cat entry-1/partial.txt; echo 'WINNER: entry-1'"]
         "#,
     )
     .unwrap();
@@ -121,7 +121,7 @@ fn timed_out_competitor_is_stopped_and_its_partial_work_judged() {
 
 #[test]
 fn competitors_run_in_parallel() {
-    let sleeper = r#"command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; sleep 1", "{prompt}"]"#;
+    let sleeper = r#"command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; sleep 1"]"#;
     let config = Config::parse(&format!(
         r#"
         [[competitors]]
@@ -135,7 +135,7 @@ fn competitors_run_in_parallel() {
         {sleeper}
         [judge]
         name = "judge"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; echo 'WINNER: entry-3'", "{{prompt}}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; echo 'WINNER: entry-3'"]
         "#
     ))
     .unwrap();
@@ -167,7 +167,7 @@ fn opencode_agents_get_llm_config_only_while_running() {
     fs::create_dir_all(opencode.parent().unwrap()).unwrap();
     fs::write(
         &opencode,
-        "#!/bin/sh\ncase \"$1\" in *capital*) echo Paris; exit 0;; esac\ncp opencode.json seen.json\n",
+        "#!/bin/sh\np=$(cat)\ncase \"$p\" in *capital*) echo Paris; exit 0;; esac\ncp opencode.json seen.json\n",
     )
     .unwrap();
     fs::set_permissions(&opencode, fs::Permissions::from_mode(0o755)).unwrap();
@@ -175,13 +175,13 @@ fn opencode_agents_get_llm_config_only_while_running() {
         r#"
         [[competitors]]
         name = "oc"
-        command = ["{oc}", "{{prompt}}"]
+        command = ["{oc}"]
         [[competitors]]
         name = "other"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; ls -A > seen.txt", "{{prompt}}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; ls -A > seen.txt"]
         [judge]
         name = "judge"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; echo 'WINNER: entry-1'", "{{prompt}}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; echo 'WINNER: entry-1'"]
         "#,
         oc = opencode.display()
     ))
@@ -210,13 +210,13 @@ fn cancel_stops_agents_and_ends_match_with_events() {
         r#"
         [[competitors]]
         name = "a"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; sleep 30", "{prompt}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; sleep 30"]
         [[competitors]]
         name = "b"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; sleep 30", "{prompt}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; sleep 30"]
         [judge]
         name = "judge"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; echo 'WINNER: entry-1'", "{prompt}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; echo 'WINNER: entry-1'"]
         "#,
     )
     .unwrap();
@@ -268,10 +268,10 @@ fn match_needs_two_competitors() {
         r#"
         [[competitors]]
         name = "a"
-        command = ["true", "{prompt}"]
+        command = ["true"]
         [judge]
         name = "judge"
-        command = ["true", "{prompt}"]
+        command = ["true"]
         "#,
     )
     .unwrap();
@@ -311,13 +311,13 @@ fn preflight_failure_stops_the_match_before_any_competitor_runs() {
     let toml = r#"
         [[competitors]]
         name = "good"
-        command = ["sh", "-c", "case \"$0\" in *capital*) echo Paris; exit 0;; esac; touch ran", "{prompt}"]
+        command = ["sh", "-c", "p=$(cat); case \"$p\" in *capital*) echo Paris; exit 0;; esac; touch ran"]
         [[competitors]]
         name = "wrong"
-        command = ["sh", "-c", "echo London", "{prompt}"]
+        command = ["sh", "-c", "echo London"]
         [judge]
         name = "broken-judge"
-        command = ["sh", "-c", "exit 1", "{prompt}"]
+        command = ["sh", "-c", "exit 1"]
     "#;
 
     let err = game(toml, LLMS, &out).run().unwrap_err().to_string();
@@ -352,13 +352,13 @@ fn preflight_tries_the_port_of_the_model_server() {
     let toml = r#"
         [[competitors]]
         name = "served"
-        command = ["sh", "-c", "echo Paris", "--model", "p/x", "{prompt}"]
+        command = ["sh", "-c", "echo Paris", "--model", "p/x"]
         [[competitors]]
         name = "unserved"
-        command = ["sh", "-c", "echo Paris", "{prompt}"]
+        command = ["sh", "-c", "echo Paris"]
         [judge]
         name = "judge"
-        command = ["sh", "-c", "echo Paris", "{prompt}"]
+        command = ["sh", "-c", "echo Paris"]
     "#;
     let tmp = tempfile::tempdir().unwrap();
 
