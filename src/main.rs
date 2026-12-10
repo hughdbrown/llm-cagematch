@@ -17,7 +17,7 @@ struct Cli {
     /// Config file with the judge and any extra competitors.
     #[arg(short, long, default_value = "cagematch.toml")]
     config: PathBuf,
-    /// LLM server config: an opencode config file in JSON.
+    /// LLM server config: an opencode v2 config file.
     #[arg(short, long, default_value = "llms.json")]
     llms: PathBuf,
     /// Output directory [default: cagematch-runs/<unix-time>].
@@ -32,6 +32,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
     let llms = LlmConfig::load(&cli.llms)?;
+    for warning in &llms.warnings {
+        eprintln!("{}: {warning}", cli.llms.display());
+    }
     let prompt = match &cli.prompt_file {
         Some(path) => fs::read_to_string(path)
             .with_context(|| format!("reading prompt {}", path.display()))?,

@@ -16,6 +16,7 @@
 //! test prompt. The match only starts when every check passes.
 
 use anyhow::{Context, Result, bail, ensure};
+use llm_config_files::Format;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -163,15 +164,17 @@ impl Config {
     }
 }
 
-/// The LLM server config: an opencode config file in JSON.
+/// The LLM server config: an opencode v2 config file, JSON with comments allowed.
 #[derive(Debug, Clone)]
 pub struct LlmConfig {
     /// The file as read; written verbatim as each opencode agent's project config.
     pub text: String,
-    /// Every `provider/model` it defines.
+    /// Every `provider/model` it defines and does not disable.
     pub models: Vec<String>,
-    /// Server of each provider that has a `settings.baseURL`.
+    /// Server of each `provider/model` that has a `settings.baseURL`.
     pub endpoints: HashMap<String, Endpoint>,
+    /// Providers and models in the file that were left out, and why.
+    pub warnings: Vec<String>,
 }
 
 impl LlmConfig {
@@ -184,39 +187,32 @@ impl LlmConfig {
 
     /// Parse and validate LLM config text.
     pub fn parse(text: String) -> Result<Self> {
-        let json: serde_json::Value = serde_json::from_str(&text).context("not valid JSON")?;
-        let Some(providers) = json.get("providers").and_then(|p| p.as_object()) else {
-            bail!("no \"providers\" object");
-        };
-        let models = providers
+        // Parse before detecting: the parse error says where the syntax is wrong.
+        let file = Format::LATEST.parse(&text)?;
+        let format = Format::detect(&text)?;
+        ensure!(
+            format == Format::LATEST,
+            "found {format} config, need {} (\"providers\", not \"provider\")",
+            Format::LATEST
+        );
+        let models = file.models.iter().map(|m| m.full_name()).collect();
+        let endpoints = file
+            .models
             .iter()
-            .flat_map(|(provider, p)| {
-                p.get("models")
-                    .and_then(|m| m.as_object())
-                    .into_iter()
-                    .flat_map(|m| m.keys())
-                    .map(move |model| format!("{provider}/{model}"))
-            })
-            .collect();
-        let endpoints = providers
-            .iter()
-            .filter_map(|(provider, p)| {
-                let url = p.pointer("/settings/baseURL")?.as_str()?;
-                Some((provider.clone(), Endpoint::parse(url)?))
-            })
+            .filter_map(|m| Some((m.full_name(), Endpoint::parse(m.access.base_url()?)?)))
             .collect();
         Ok(Self {
             text,
             models,
             endpoints,
+            warnings: file.warnings,
         })
     }
 
     /// The server behind an agent command's `--model provider/model`, if the
-    /// provider is defined here.
+    /// model is defined here.
     pub fn endpoint(&self, command: &[String]) -> Option<&Endpoint> {
-        let (provider, _) = model_arg(command)?.split_once('/')?;
-        self.endpoints.get(provider)
+        self.endpoints.get(model_arg(command)?)
     }
 }
 
@@ -844,7 +840,30 @@ mod tests {
     fn rejects_llm_config_without_providers() {
         let err = |text: &str| LlmConfig::parse(text.to_owned()).unwrap_err().to_string();
         assert!(err(r#"{"provider": {}}"#).contains("providers"));
-        assert!(err("{").contains("JSON"));
+        assert!(err("{").contains("line 1"), "{}", err("{"));
+        assert!(err("{}").contains("opencode"));
+    }
+
+    #[test]
+    fn llm_config_allows_comments_disabled_models_and_model_servers() {
+        let text = r#"{
+            // comments and trailing commas are opencode syntax
+            "providers": {"p": {
+                "settings": {"baseURL": "http://h:9/v1"},
+                "models": {
+                    "x": {},
+                    "y": {"settings": {"baseURL": "http://other:8/v1"}},
+                    "z": {"disabled": true},
+                },
+            }},
+        }"#;
+        let llms = LlmConfig::parse(text.to_owned()).unwrap();
+        assert_eq!(llms.text, text, "agents get the file verbatim");
+        assert_eq!(llms.models, ["p/x", "p/y"]);
+        assert_eq!(llms.endpoints["p/x"].host, "h");
+        assert_eq!(llms.endpoints["p/y"].host, "other");
+        assert_eq!(llms.warnings.len(), 1, "{:?}", llms.warnings);
+        assert!(llms.warnings[0].contains("p/z is disabled"));
     }
 
     #[test]
