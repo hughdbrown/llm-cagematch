@@ -17,7 +17,8 @@ command = ["claude", "-p", "--dangerously-skip-permissions", "--model", "opus", 
 
 [[competitors]]
 name = "codex"
-command = ["codex", "exec", "--full-auto", "{prompt}"]
+# Competitors run in a temp directory, which is not a git repo; codex refuses that without the flag.
+command = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "{prompt}"]
 
 # The judge runs inside the arena directory holding entry-1..N. This is the
 # default; in the TUI, Enter on a model makes it the judge for that session.
