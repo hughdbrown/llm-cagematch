@@ -23,4 +23,5 @@ command = ["codex", "exec", "--full-auto", "{prompt}"]
 # default; in the TUI, Enter on a model makes it the judge for that session.
 [judge]
 name = "claude-judge"
-command = ["claude", "-p", "--model", "opus", "--allowedTools", "Read,Glob,Grep,Bash", "{prompt}"]
+# --allowedTools takes every argument up to the next flag, so keep -p between it and the prompt.
+command = ["claude", "--model", "opus", "--allowedTools", "Read,Glob,Grep,Bash", "-p", "{prompt}"]
