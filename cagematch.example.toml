@@ -19,7 +19,8 @@ command = ["claude", "-p", "--dangerously-skip-permissions", "--model", "opus", 
 name = "codex"
 command = ["codex", "exec", "--full-auto", "{prompt}"]
 
-# The judge runs inside the arena directory holding entry-1..N.
+# The judge runs inside the arena directory holding entry-1..N. This is the
+# default; in the TUI, Enter on a model makes it the judge for that session.
 [judge]
 name = "claude-judge"
 command = ["claude", "-p", "--model", "opus", "--allowedTools", "Read,Glob,Grep,Bash", "{prompt}"]

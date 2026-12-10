@@ -3,7 +3,8 @@
 
 use anyhow::Result;
 use llm_cagematch::{
-    Competitor, Entry, Event as MatchEvent, Finish, Judge, LlmConfig, Match, Outcome, export, slug,
+    Competitor, Entry, Event as MatchEvent, Finish, Judge, LlmConfig, Match, Outcome, export,
+    same_model, slug,
 };
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -86,7 +87,10 @@ pub struct App {
     cursor: usize,
     focus: Focus,
     prompt: TextArea<'static>,
+    /// The judge from the config file.
     judge: Judge,
+    /// Index in `pool` of the model the user chose to judge instead.
+    chosen_judge: Option<usize>,
     llms: LlmConfig,
     ui_skills: Vec<String>,
     use_ui_skills: bool,
@@ -115,6 +119,7 @@ impl App {
             focus: Focus::Models,
             prompt,
             judge,
+            chosen_judge: None,
             llms,
             ui_skills,
             use_ui_skills,
@@ -122,6 +127,25 @@ impl App {
             status: String::new(),
             run: None,
             quit: false,
+        }
+    }
+
+    /// The judge for the next match: the user's choice, else the configured one.
+    fn judge(&self) -> Judge {
+        match self.chosen_judge {
+            Some(i) => Judge {
+                name: self.pool[i].name.clone(),
+                command: self.pool[i].command.clone(),
+            },
+            None => self.judge.clone(),
+        }
+    }
+
+    /// Whether model `index` is the judge.
+    fn is_judge(&self, index: usize) -> bool {
+        match self.chosen_judge {
+            Some(i) => i == index,
+            None => same_model(&self.pool[index].command, &self.judge.command),
         }
     }
 
@@ -171,6 +195,10 @@ impl App {
                     *p = !*p;
                 }
             }
+            // On the judge itself, Enter goes back to the configured judge.
+            (_, KeyCode::Enter) if self.cursor < self.pool.len() => {
+                self.chosen_judge = (!self.is_judge(self.cursor)).then_some(self.cursor);
+            }
             (_, KeyCode::Char('u')) => self.use_ui_skills = !self.use_ui_skills,
             _ => {}
         }
@@ -205,12 +233,13 @@ impl App {
             .iter()
             .map(|c| Row::new(&c.name, Some(c.timeout_secs)))
             .collect();
-        rows.push(Row::new(&format!("judge: {}", self.judge.name), None));
+        let judge = self.judge();
+        rows.push(Row::new(&format!("judge: {}", judge.name), None));
         let (events, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let game = Match {
             competitors,
-            judge: self.judge.clone(),
+            judge,
             llms: self.llms.clone(),
             task,
             skills: if self.use_ui_skills {
@@ -286,15 +315,34 @@ impl App {
         let [left, right] =
             Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
                 .areas(main);
+        let [judge_area, models] =
+            Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(left);
+
+        let judge_style = Style::default().fg(Color::Yellow).bold();
+        let source = match self.chosen_judge {
+            Some(_) => "your choice",
+            None => "from config",
+        };
+        frame.render_widget(
+            Paragraph::new(self.judge().name)
+                .style(judge_style)
+                .block(Block::bordered().title(format!(" Judge ({source}) "))),
+            judge_area,
+        );
 
         let picked = self.picked.iter().filter(|p| **p).count();
         let items: Vec<ListItem> = self
             .pool
             .iter()
             .zip(&self.picked)
-            .map(|(c, p)| {
+            .enumerate()
+            .map(|(i, (c, p))| {
                 let mark = if *p { "[x]" } else { "[ ]" };
-                ListItem::new(format!("{mark} {}", c.name))
+                if self.is_judge(i) {
+                    ListItem::new(format!("{mark} JUDGE {}", c.name)).style(judge_style)
+                } else {
+                    ListItem::new(format!("{mark} {}", c.name))
+                }
             })
             .collect();
         let list = List::new(items)
@@ -304,7 +352,7 @@ impl App {
             ))
             .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
         let mut state = ListState::default().with_selected(Some(self.cursor));
-        frame.render_stateful_widget(list, left, &mut state);
+        frame.render_stateful_widget(list, models, &mut state);
 
         let mut prompt = self.prompt.clone();
         prompt.set_block(focus_block(
@@ -319,13 +367,13 @@ impl App {
             "off".to_owned()
         };
         let info_line = Line::from(vec![
-            format!("Judge: {}   UI skills: {skills}   ", self.judge.name).into(),
+            format!("UI skills: {skills}   ").into(),
             self.status.clone().red(),
         ]);
         frame.render_widget(Paragraph::new(info_line), info);
         let keys = match self.focus {
             Focus::Models => {
-                "Space pick  ↑↓ move  ⇧↑⇧↓ top/bottom  u UI skills  Tab prompt  Ctrl+R run  q quit"
+                "Space pick  Enter judge  ↑↓/⇧↑↓ move  u skills  Tab prompt  Ctrl+R run  q quit"
             }
             Focus::Prompt => {
                 "Edit the prompt  Ctrl+A/E line start/end  Esc/Tab models  Ctrl+R run  Ctrl+C quit"
@@ -842,7 +890,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = app(
             vec![sh("alpha", "true"), sh("beta", "true"), sh("gamma", "true")],
-            "true",
+            "echo judging",
             tmp.path().join("run"),
         );
         let s = screen(&app);
@@ -869,6 +917,70 @@ mod tests {
         assert_eq!(app.picked, [true, false, true]);
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.focus, Focus::Models);
+    }
+
+    /// The screen line of the Models list that shows `name`.
+    fn model_line(app: &App, name: &str) -> String {
+        screen(app)
+            .lines()
+            .find(|l| l.contains("[ ]") && l.contains(name))
+            .unwrap_or_else(|| panic!("no row for {name}"))
+            .to_owned()
+    }
+
+    #[test]
+    fn setup_shows_the_configured_judge_and_marks_its_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = vec![Competitor::opencode("p/x"), Competitor::opencode("p/y")];
+        let mut app = app(pool, "true", tmp.path().join("run"));
+        let s = screen(&app);
+        assert!(s.contains("Judge (from config)"), "{s}");
+        assert!(!s.contains("JUDGE"), "the judge is not in the list: {s}");
+
+        // Same program and model, other flags: still the same model.
+        app.judge = Judge {
+            name: "my-judge".to_owned(),
+            command: ["opencode", "run", "-m", "p/y", "{prompt}"]
+                .map(str::to_owned)
+                .to_vec(),
+        };
+        assert!(screen(&app).contains("my-judge"));
+        assert!(model_line(&app, "p/y").contains("JUDGE"));
+        assert!(!model_line(&app, "p/x").contains("JUDGE"));
+    }
+
+    #[test]
+    fn enter_overrides_the_judge_and_enter_again_restores_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app(
+            vec![
+                sh("alpha", "true"),
+                sh("beta", "true"),
+                sh("gamma", "echo 'WINNER: entry-2'"),
+            ],
+            "echo 'WINNER: entry-1'",
+            tmp.path().join("run"),
+        );
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&app).contains("Judge (your choice)"));
+        assert!(model_line(&app, "gamma").contains("JUDGE"));
+        assert_eq!(app.picked, [true, true, false], "judging is not competing");
+
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&app).contains("Judge (from config)"));
+        assert!(!model_line(&app, "gamma").contains("JUDGE"));
+
+        press(&mut app, KeyCode::Enter);
+        ctrl(&mut app, 'r');
+        assert!(screen(&app).contains("judge: gamma"), "{}", screen(&app));
+        wait_done(&mut app);
+        let s = screen(&app);
+        assert!(s.contains("Winner: beta"), "gamma's verdict counts: {s}");
     }
 
     #[test]

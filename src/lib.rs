@@ -106,6 +106,18 @@ fn default_ui_skills() -> Vec<String> {
     vec!["hallmark".to_owned()]
 }
 
+/// The value of an agent command's `--model` or `-m` option.
+fn model_arg(command: &[String]) -> Option<&str> {
+    let at = command.iter().position(|a| a == "--model" || a == "-m")?;
+    command.get(at + 1).map(String::as_str)
+}
+
+/// Whether two agent commands run the same model: they are identical, or have the
+/// same program and `--model` and differ only in other options.
+pub fn same_model(a: &[String], b: &[String]) -> bool {
+    a == b || (a.first() == b.first() && model_arg(a).is_some() && model_arg(a) == model_arg(b))
+}
+
 fn check_agent(name: &str, command: &[String]) -> Result<()> {
     ensure!(!name.trim().is_empty(), "agent name must not be empty");
     ensure!(!command.is_empty(), "agent '{name}' has an empty command");
@@ -210,8 +222,7 @@ impl LlmConfig {
     /// The server behind an agent command's `--model provider/model`, if the
     /// provider is defined here.
     pub fn endpoint(&self, command: &[String]) -> Option<&Endpoint> {
-        let at = command.iter().position(|a| a == "--model" || a == "-m")?;
-        let (provider, _) = command.get(at + 1)?.split_once('/')?;
+        let (provider, _) = model_arg(command)?.split_once('/')?;
         self.endpoints.get(provider)
     }
 }
@@ -792,6 +803,17 @@ mod tests {
         name = "j"
         command = ["j", "{prompt}"]
     "#;
+
+    #[test]
+    fn same_model_ignores_other_options_but_needs_a_model() {
+        let cmd = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let opus = cmd("claude -p --model opus {prompt}");
+        assert!(same_model(&opus, &cmd("claude --model opus -x {prompt}")));
+        assert!(!same_model(&opus, &cmd("claude --model sonnet {prompt}")));
+        assert!(!same_model(&opus, &cmd("other --model opus {prompt}")));
+        assert!(same_model(&cmd("codex {prompt}"), &cmd("codex {prompt}")));
+        assert!(!same_model(&cmd("sh a {prompt}"), &cmd("sh b {prompt}")));
+    }
 
     #[test]
     fn parses_valid_config_with_default_skills() {
