@@ -169,6 +169,7 @@ impl App {
             }
             return;
         }
+        self.status.clear();
         if ctrl && key.code == KeyCode::Char('r') {
             if let Err(e) = self.start() {
                 self.status = format!("{e:#}");
@@ -209,6 +210,44 @@ impl App {
             (_, KeyCode::Char('u')) => self.use_ui_skills = !self.use_ui_skills,
             _ => {}
         }
+    }
+
+    /// What Ctrl+R will do, or what is still missing before it can.
+    fn plan(&self) -> Line<'static> {
+        let limits: Vec<u64> = self
+            .pool
+            .iter()
+            .zip(&self.picked)
+            .filter(|(_, picked)| **picked)
+            .map(|(c, _)| c.timeout_secs)
+            .collect();
+        let mut steps = vec![];
+        if limits.len() < 2 {
+            steps.push("pick 2 or more models (Space)");
+        }
+        if self.prompt.lines().iter().all(|l| l.trim().is_empty()) {
+            steps.push("write a task (Tab)");
+        }
+        if !steps.is_empty() {
+            return format!("To start: {}, then press Ctrl+R", steps.join(", "))
+                .cyan()
+                .into();
+        }
+        let (min, max) = limits
+            .iter()
+            .fold((u64::MAX, 0), |(lo, hi), &l| (lo.min(l), hi.max(l)));
+        let limit = if min == max {
+            format!("{max}s")
+        } else {
+            format!("{min}-{max}s")
+        };
+        format!(
+            "Ctrl+R starts: {} competitors · {limit} each · judge {}",
+            limits.len(),
+            self.judge().name
+        )
+        .green()
+        .into()
     }
 
     /// Start the match with the picked models and the edited prompt.
@@ -308,8 +347,9 @@ impl App {
     }
 
     fn render_setup(&self, frame: &mut Frame) {
-        let [main, info, help] = Layout::vertical([
+        let [main, plan, info, help] = Layout::vertical([
             Constraint::Min(3),
+            Constraint::Length(2),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -364,6 +404,13 @@ impl App {
             self.focus == Focus::Prompt,
         ));
         frame.render_widget(&prompt, right);
+
+        // Every agent runs headless: nothing it does can stop to ask the user.
+        let warning = "No permission prompts: agents and judge can edit files and run commands";
+        frame.render_widget(
+            Paragraph::new(vec![self.plan(), warning.yellow().into()]),
+            plan,
+        );
 
         let skills = if self.use_ui_skills {
             self.ui_skills.join(", ")
@@ -960,6 +1007,45 @@ mod tests {
         assert_eq!(app.picked, [true, false, true]);
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.focus, Focus::Models);
+    }
+
+    #[test]
+    fn setup_says_what_is_missing_then_what_ctrl_r_will_do() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut slow = sh("beta", "true");
+        slow.timeout_secs = 90;
+        let mut app = app(
+            vec![sh("alpha", "true"), sh("gamma", "true"), slow],
+            "true",
+            tmp.path().join("run"),
+        );
+        app.prompt = TextArea::default();
+        let s = screen(&app);
+        assert!(
+            s.contains("To start: pick 2 or more models (Space), write a task (Tab), then press"),
+            "{s}"
+        );
+        assert!(s.contains("No permission prompts"), "{s}");
+
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(screen(&app).contains("To start: write a task (Tab), then press"));
+        ctrl(&mut app, 'r');
+        assert!(screen(&app).contains("the prompt is empty"));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('x'));
+        let s = screen(&app);
+        assert!(
+            s.contains("Ctrl+R starts: 2 competitors · 60s each · judge judge"),
+            "{s}"
+        );
+        assert!(!s.contains("the prompt is empty"), "fixed errors go: {s}");
+
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(screen(&app).contains("3 competitors · 60-90s each"));
     }
 
     /// The screen line of the Models list that shows `name`.
