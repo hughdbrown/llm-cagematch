@@ -99,6 +99,8 @@ pub struct App {
     out: Option<PathBuf>,
     status: String,
     run: Option<Run>,
+    /// Summaries of the finished matches the user left with Esc.
+    past: Vec<String>,
     pub quit: bool,
 }
 
@@ -128,6 +130,7 @@ impl App {
             out,
             status: String::new(),
             run: None,
+            past: vec![],
             quit: false,
         }
     }
@@ -159,7 +162,9 @@ impl App {
             return;
         }
         if let Some(run) = &mut self.run {
-            if run.key(key) {
+            if key.code == KeyCode::Esc && run.at_result() {
+                self.past.extend(self.run.take().map(|run| run.summary()));
+            } else if run.key(key) {
                 self.quit = true;
             }
             return;
@@ -219,6 +224,8 @@ impl App {
         let task = self.prompt.lines().join("\n");
         anyhow::ensure!(!task.trim().is_empty(), "the prompt is empty (Tab to edit)");
         let out = match &self.out {
+            // A match left with Esc has filled `--out`; the next goes beside it.
+            Some(out) if !self.past.is_empty() => unused(out),
             Some(out) => out.clone(),
             None => {
                 let secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -286,18 +293,11 @@ impl App {
         }
     }
 
-    /// One line for the terminal after the UI closes.
+    /// Every match's result and folder, for the terminal after the UI closes.
     pub fn summary(&self) -> Option<String> {
-        let run = self.run.as_ref()?;
-        let result = match &run.result {
-            Some(Ok(o)) => match &o.winner {
-                Some(w) => format!("Winner: {w}"),
-                None => "Judge named no winner".to_owned(),
-            },
-            Some(Err(e)) => format!("Error: {e}"),
-            None => "Cancelled".to_owned(),
-        };
-        Some(format!("{result}\nResults: {}", run.out.display()))
+        let mut all = self.past.clone();
+        all.extend(self.run.as_ref().map(Run::summary));
+        (!all.is_empty()).then(|| all.join("\n"))
     }
 
     pub fn render(&self, frame: &mut Frame) {
@@ -387,6 +387,14 @@ impl App {
     }
 }
 
+/// `base`, or the first of `base-2`, `base-3`, … if it exists.
+fn unused(base: &Path) -> PathBuf {
+    std::iter::once(base.to_owned())
+        .chain((2..).map(|n| PathBuf::from(format!("{}-{n}", base.display()))))
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| base.to_owned())
+}
+
 fn focus_block(title: String, focused: bool) -> Block<'static> {
     let block = Block::bordered().title(title);
     if focused {
@@ -456,6 +464,24 @@ impl Run {
         } else {
             format!("entry-{} {name}", index + 1)
         }
+    }
+
+    /// The result and its folder.
+    fn summary(&self) -> String {
+        let result = match &self.result {
+            Some(Ok(o)) => match &o.winner {
+                Some(w) => format!("Winner: {w}"),
+                None => "Judge named no winner".to_owned(),
+            },
+            Some(Err(e)) => format!("Error: {e}"),
+            None => "Cancelled".to_owned(),
+        };
+        format!("{result}\nResults: {}", self.out.display())
+    }
+
+    /// Whether the match is over and nothing is open on top of it.
+    fn at_result(&self) -> bool {
+        self.result.is_some() && self.overlay.is_none() && self.save.is_none()
     }
 
     /// Handle a key; returns true to quit.
@@ -544,18 +570,8 @@ impl Run {
                 .take(48)
                 .collect::<String>()
         );
-        let free = |p: &str| !Path::new(p).exists();
-        let dest = (1..)
-            .map(|n| {
-                if n == 1 {
-                    base.clone()
-                } else {
-                    format!("{base}-{n}")
-                }
-            })
-            .find(|p| free(p))
-            .unwrap_or(base);
-        let mut input = TextArea::new(vec![dest]);
+        let dest = unused(Path::new(&base));
+        let mut input = TextArea::new(vec![dest.display().to_string()]);
         input.move_cursor(CursorMove::End);
         input.set_cursor_line_style(Style::default());
         input.set_block(focus_block(
@@ -700,7 +716,7 @@ impl Run {
         let keys = if self.overlay.is_some() {
             "↑↓ line  ←→ or b/Space page  ⇧↑ top  ⇧↓ end (follow)  Esc close"
         } else if self.result.is_some() {
-            "↑↓ move  ⇧↑⇧↓ first/last  ←→ fold  Space toggle  a all  Enter output  s save  q quit"
+            "↑↓/⇧↑↓ move  ←→/Space fold  a all  Enter output  s save  Esc setup  q quit"
         } else {
             "↑↓ move  ⇧↑⇧↓ first/last  ←→ fold  Space toggle  a all  Enter full output  q quit"
         };
@@ -1101,6 +1117,43 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("│WINNER: entry-1"), "the end is in view: {s}");
+    }
+
+    #[test]
+    fn esc_returns_from_a_finished_match_to_setup_for_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app(
+            vec![sh("alpha", "sleep 0.3"), sh("beta", "true")],
+            "echo 'WINNER: entry-1'",
+            tmp.path().join("run"),
+        );
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        ctrl(&mut app, 'r');
+        press(&mut app, KeyCode::Esc);
+        assert!(app.run.is_some(), "Esc does not leave a running match");
+        wait_done(&mut app);
+
+        // Esc first closes whatever is open on top of the result.
+        for open in [KeyCode::Enter, KeyCode::Char('s')] {
+            press(&mut app, open);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.run.is_some());
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(app.run.is_none());
+        assert_eq!(app.picked, [true, true]);
+        assert_eq!(app.prompt.lines(), ["do it"]);
+
+        // The first match filled the output folder; the second gets its own.
+        ctrl(&mut app, 'r');
+        assert!(app.run.is_some(), "{}", app.status);
+        wait_done(&mut app);
+        assert!(tmp.path().join("run/verdict.md").exists());
+        assert!(tmp.path().join("run-2/verdict.md").exists());
+        let summary = app.summary().unwrap();
+        assert_eq!(summary.matches("Winner: alpha").count(), 2, "{summary}");
     }
 
     #[test]
