@@ -226,11 +226,26 @@ fn check_agent(name: &str, command: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Read a config file; if it is missing, say which `example` to copy or `flag` to pass.
+fn read_config(path: &Path, what: &str, example: &str, flag: &str) -> Result<String> {
+    fs::read_to_string(path).map_err(|e| {
+        let shown = path.display();
+        let context = if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "{what} {shown} not found; copy {example} from the llm-cagematch \
+                 source folder to {shown}, or pass {flag} FILE"
+            )
+        } else {
+            format!("reading {what} {shown}")
+        };
+        anyhow::Error::new(e).context(context)
+    })
+}
+
 impl Config {
     /// Read and validate a config file.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("reading config {}", path.display()))?;
+        let text = read_config(path, "config", "cagematch.example.toml", "--config")?;
         Self::parse(&text).with_context(|| format!("invalid config {}", path.display()))
     }
 
@@ -303,8 +318,7 @@ pub struct LlmConfig {
 impl LlmConfig {
     /// Read and validate an LLM config file.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("reading LLM config {}", path.display()))?;
+        let text = read_config(path, "LLM config", "llms.json", "--llms")?;
         Self::parse(text).with_context(|| format!("invalid LLM config {}", path.display()))
     }
 

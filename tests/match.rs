@@ -372,3 +372,24 @@ fn preflight_tries_the_port_of_the_model_server() {
         format!("preflight failed; served: port {closed} on 127.0.0.1 is not open")
     );
 }
+
+#[test]
+fn a_missing_config_says_what_to_copy_and_which_flag_to_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("gone");
+
+    let e = Config::load(&path).unwrap_err().to_string();
+    assert!(
+        e.contains("copy cagematch.example.toml") && e.contains("--config FILE"),
+        "{e}"
+    );
+    let e = LlmConfig::load(&path).unwrap_err().to_string();
+    assert!(
+        e.contains("copy llms.json") && e.contains("--llms FILE"),
+        "{e}"
+    );
+
+    // Only a missing file gets the advice: a directory is there but unreadable.
+    let e = Config::load(tmp.path()).unwrap_err().to_string();
+    assert!(e.starts_with("reading config"), "{e}");
+}
