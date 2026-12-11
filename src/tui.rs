@@ -81,6 +81,8 @@ struct Run {
     save: Option<TextArea<'static>>,
     /// Outcome of the last save, shown in the footer until the next key.
     notice: Option<Result<String, String>>,
+    /// `q` was pressed during the match; the next key answers whether to stop it.
+    confirm_quit: bool,
 }
 
 pub struct App {
@@ -311,6 +313,7 @@ impl App {
             overlay: None,
             save: None,
             notice: None,
+            confirm_quit: false,
         });
         Ok(())
     }
@@ -545,6 +548,9 @@ impl Run {
             return false;
         }
         self.notice = None;
+        if std::mem::take(&mut self.confirm_quit) && self.result.is_none() {
+            return key.code == KeyCode::Char('y');
+        }
         if key.code == KeyCode::Char('s') && self.overlay.is_none() {
             self.open_save();
             return false;
@@ -571,6 +577,7 @@ impl Run {
         let last = self.rows.len() - 1;
         let row = &mut self.rows[self.cursor];
         match key.code {
+            KeyCode::Char('q') if self.result.is_none() => self.confirm_quit = true,
             KeyCode::Char('q') => return true,
             KeyCode::Up if shifted(&key) => self.cursor = 0,
             KeyCode::Down if shifted(&key) => self.cursor = last,
@@ -765,6 +772,11 @@ impl Run {
             "↑↓ move  ⇧↑⇧↓ first/last  ←→ fold  Space toggle  a all  Enter full output  q quit"
         };
         let footer = match &self.notice {
+            _ if self.confirm_quit && self.result.is_none() => {
+                Paragraph::new("Stop all models and quit?  y stop and quit  any other key continue")
+                    .yellow()
+                    .bold()
+            }
             Some(Ok(msg)) => Paragraph::new(msg.clone().green()),
             Some(Err(msg)) => Paragraph::new(msg.clone().red()),
             None => Paragraph::new(keys).dim(),
@@ -1260,6 +1272,25 @@ mod tests {
     }
 
     #[test]
+    fn a_quit_question_left_open_goes_away_when_the_match_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app(
+            vec![sh("alpha", "sleep 0.3"), sh("beta", "true")],
+            "echo 'WINNER: entry-1'",
+            tmp.path().join("run"),
+        );
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        ctrl(&mut app, 'r');
+        press(&mut app, KeyCode::Char('q'));
+        wait_done(&mut app);
+        assert!(!screen(&app).contains("Stop all models"));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.quit, "a finished match quits without asking");
+    }
+
+    #[test]
     fn failed_preflight_shows_on_its_row_and_stops_the_match() {
         let tmp = tempfile::tempdir().unwrap();
         let wrong = Competitor {
@@ -1428,6 +1459,21 @@ mod tests {
 
         let start = Instant::now();
         press(&mut app, KeyCode::Char('q'));
+        assert!(!app.quit);
+        assert!(
+            screen(&app).contains("Stop all models and quit?"),
+            "{}",
+            screen(&app)
+        );
+        // Only y quits: a second q, or any other key, keeps the match and does nothing else.
+        for key in [KeyCode::Char('q'), KeyCode::Down] {
+            press(&mut app, key);
+            assert!(!app.quit);
+            assert!(!screen(&app).contains("Stop all models"));
+            assert_eq!(app.run.as_ref().unwrap().cursor, 0);
+            press(&mut app, KeyCode::Char('q'));
+        }
+        press(&mut app, KeyCode::Char('y'));
         assert!(app.quit);
         app.shutdown();
         assert!(start.elapsed() < Duration::from_secs(5));
