@@ -463,8 +463,12 @@ pub enum Event {
     Checked { index: usize, error: Option<String> },
     /// Competitor `index` started; its output goes to `log`.
     Started { index: usize, log: PathBuf },
-    /// Competitor `index` stopped.
-    Finished { index: usize, finish: Finish },
+    /// Competitor `index` stopped; `empty` if it left nothing in its directory.
+    Finished {
+        index: usize,
+        finish: Finish,
+        empty: bool,
+    },
     /// The judge started; its verdict goes to `log`.
     Judging { log: PathBuf },
 }
@@ -860,7 +864,12 @@ impl Match {
                 let _ = fs::write(&log, format!("{e:#}\n"));
                 Finish::Failed
             });
-        let _ = self.events.send(Event::Finished { index, finish });
+        let empty = fs::read_dir(work.path()).is_ok_and(|mut files| files.next().is_none());
+        let _ = self.events.send(Event::Finished {
+            index,
+            finish,
+            empty,
+        });
         let work = work.keep();
         let dest = arena.join(&label);
         // shortcut: rename fails across filesystems; copy recursively if temp and out ever differ.

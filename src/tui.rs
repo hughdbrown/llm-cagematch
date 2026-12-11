@@ -54,6 +54,8 @@ struct Row {
     log: Option<PathBuf>,
     started: Option<Instant>,
     ended: Option<(Finish, Duration)>,
+    /// The competitor stopped without leaving a file.
+    empty: bool,
     check: Check,
     expanded: bool,
 }
@@ -402,6 +404,7 @@ impl Row {
             log: None,
             started: None,
             ended: None,
+            empty: false,
             check: Check::NotYet,
             expanded: false,
         }
@@ -409,11 +412,15 @@ impl Row {
 
     fn status(&self) -> Span<'static> {
         let secs = |d: Duration| d.as_secs();
+        let files = if self.empty { ", no files" } else { "" };
         match (self.started, self.ended) {
             (_, Some((finish, took))) => match finish {
+                Finish::Completed if self.empty => {
+                    format!("completed {}s{files}", secs(took)).yellow()
+                }
                 Finish::Completed => format!("completed {}s", secs(took)).green(),
-                Finish::Failed => format!("failed {}s", secs(took)).red(),
-                Finish::TimedOut => format!("timed out {}s", secs(took)).magenta(),
+                Finish::Failed => format!("failed {}s{files}", secs(took)).red(),
+                Finish::TimedOut => format!("timed out {}s{files}", secs(took)).magenta(),
                 Finish::Cancelled => "cancelled".dark_gray(),
             },
             (Some(start), None) => match self.limit {
@@ -441,6 +448,16 @@ impl Row {
 }
 
 impl Run {
+    /// Row `index` as the judge's verdict calls it: competitors get their entry label.
+    fn title(&self, index: usize) -> String {
+        let name = &self.rows[index].name;
+        if index + 1 == self.rows.len() {
+            name.clone()
+        } else {
+            format!("entry-{} {name}", index + 1)
+        }
+    }
+
     /// Handle a key; returns true to quit.
     fn key(&mut self, key: KeyEvent) -> bool {
         if let Some(input) = &mut self.save {
@@ -595,8 +612,13 @@ impl Run {
                     self.rows[index].log = Some(log);
                     self.rows[index].started = Some(Instant::now());
                 }
-                MatchEvent::Finished { index, finish } => {
+                MatchEvent::Finished {
+                    index,
+                    finish,
+                    empty,
+                } => {
                     let row = &mut self.rows[index];
+                    row.empty = empty;
                     row.ended =
                         Some((finish, row.started.map(|s| s.elapsed()).unwrap_or_default()));
                 }
@@ -650,7 +672,7 @@ impl Run {
         for (i, row) in self.rows.iter().enumerate() {
             let arrow = if row.expanded { "▾" } else { "▸" };
             let mut header = Line::from(vec![
-                format!("{arrow} {:<44} ", row.name).into(),
+                format!("{arrow} {:<52} ", self.title(i)).into(),
                 row.status(),
             ]);
             if i == self.cursor {
@@ -706,7 +728,16 @@ impl Run {
     fn render_overlay(&self, frame: &mut Frame, overlay: &Overlay, area: Rect) {
         let row = &self.rows[self.cursor];
         let area = area.inner(ratatui::layout::Margin::new(2, 1));
-        let inner_height = usize::from(area.height.saturating_sub(2));
+        // The overlay hides the rows, so the verdict needs its own key to the entry labels.
+        let judge = self.rows.len() - 1;
+        let mut text: Vec<Line> = if self.cursor == judge {
+            (0..judge)
+                .map(|i| Line::from(self.title(i)).cyan())
+                .collect()
+        } else {
+            vec![]
+        };
+        let inner_height = usize::from(area.height.saturating_sub(2)).saturating_sub(text.len());
         let lines = wrap(
             &row.output(),
             usize::from(area.width.saturating_sub(2)).max(1),
@@ -717,13 +748,14 @@ impl Run {
         } else {
             overlay.scroll.min(max_scroll)
         };
-        let text: Vec<Line> = lines[scroll..]
-            .iter()
-            .take(inner_height)
-            .map(|l| Line::from(l.as_str()))
-            .collect();
+        text.extend(
+            lines[scroll..]
+                .iter()
+                .take(inner_height)
+                .map(|l| Line::from(l.as_str())),
+        );
         let block = Block::bordered()
-            .title(format!(" {} ", row.name))
+            .title(format!(" {} ", self.title(self.cursor)))
             .title_bottom(format!(
                 " {}/{} ",
                 (scroll + inner_height).min(lines.len()),
@@ -1034,6 +1066,41 @@ mod tests {
         press(&mut app, KeyCode::Char('q'));
         assert!(app.quit);
         assert!(app.summary().unwrap().contains("Winner: alpha"));
+    }
+
+    #[test]
+    fn rows_carry_entry_labels_and_say_when_a_model_left_no_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app(
+            vec![sh("alpha", "echo x > x.txt"), sh("beta", "true")],
+            "seq 1 100; echo 'WINNER: entry-1'",
+            tmp.path().join("run"),
+        );
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        ctrl(&mut app, 'r');
+        wait_done(&mut app);
+
+        let s = screen(&app);
+        let row = |name: &str| s.lines().find(|l| l.contains(name)).unwrap();
+        assert!(!row("entry-1 alpha").contains("no files"), "{s}");
+        assert!(
+            row("entry-2 beta").contains("completed 0s, no files"),
+            "{s}"
+        );
+        assert!(!row("judge: judge").contains("no files"), "{s}");
+
+        // The verdict names entries, so its overlay shows whose they are, even scrolled.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        let s = screen(&app);
+        assert!(
+            s.contains("│entry-1 alpha") && s.contains("│entry-2 beta"),
+            "{s}"
+        );
+        assert!(s.contains("│WINNER: entry-1"), "the end is in view: {s}");
     }
 
     #[test]
