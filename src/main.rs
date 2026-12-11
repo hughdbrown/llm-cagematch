@@ -40,9 +40,13 @@ fn main() -> Result<()> {
             .with_context(|| format!("reading prompt {}", path.display()))?,
         None => String::new(),
     };
+    let pool = config.pool(&llms);
+    let judge = config
+        .judge(&pool)
+        .with_context(|| format!("invalid config {}", cli.config.display()))?;
     let mut app = tui::App::new(
-        config.pool(&llms),
-        config.judge,
+        pool,
+        judge,
         llms,
         config.ui_skills,
         cli.ui,

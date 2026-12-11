@@ -133,10 +133,7 @@ impl App {
     /// The judge for the next match: the user's choice, else the configured one.
     fn judge(&self) -> Judge {
         match self.chosen_judge {
-            Some(i) => Judge {
-                name: self.pool[i].name.clone(),
-                command: self.pool[i].command.clone(),
-            },
+            Some(i) => Judge::from(&self.pool[i]),
             None => self.judge.clone(),
         }
     }
@@ -145,7 +142,10 @@ impl App {
     fn is_judge(&self, index: usize) -> bool {
         match self.chosen_judge {
             Some(i) => i == index,
-            None => same_model(&self.pool[index].command, &self.judge.command),
+            None => {
+                let c = &self.pool[index];
+                c.access == self.judge.access && same_model(&c.command, &self.judge.command)
+            }
         }
     }
 
@@ -323,8 +323,9 @@ impl App {
             Some(_) => "your choice",
             None => "from config",
         };
+        let judge = self.judge();
         frame.render_widget(
-            Paragraph::new(self.judge().name)
+            Paragraph::new(format!("{} ({})", judge.name, judge.access.as_str()))
                 .style(judge_style)
                 .block(Block::bordered().title(format!(" Judge ({source}) "))),
             judge_area,
@@ -338,10 +339,11 @@ impl App {
             .enumerate()
             .map(|(i, (c, p))| {
                 let mark = if *p { "[x]" } else { "[ ]" };
+                let model = format!("{} ({})", c.name, c.access.as_str());
                 if self.is_judge(i) {
-                    ListItem::new(format!("{mark} JUDGE {}", c.name)).style(judge_style)
+                    ListItem::new(format!("{mark} JUDGE {model}")).style(judge_style)
                 } else {
-                    ListItem::new(format!("{mark} {}", c.name))
+                    ListItem::new(format!("{mark} {model}"))
                 }
             })
             .collect();
@@ -800,6 +802,7 @@ pub fn wrap(lines: &[String], width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm_cagematch::Access;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyEvent;
@@ -832,6 +835,7 @@ mod tests {
             name: name.to_owned(),
             command: vec!["sh".into(), "-c".into(), format!("{ANSWER}{script}")],
             timeout_secs: 60,
+            access: Access::Custom,
         }
     }
 
@@ -839,6 +843,7 @@ mod tests {
         let judge = Judge {
             name: "judge".to_owned(),
             command: vec!["sh".into(), "-c".into(), format!("{ANSWER}{judge_script}")],
+            access: Access::Custom,
         };
         App::new(
             pool,
@@ -921,7 +926,9 @@ mod tests {
     #[test]
     fn setup_shows_the_configured_judge_and_marks_its_model() {
         let tmp = tempfile::tempdir().unwrap();
-        let pool = vec![Competitor::opencode("p/x"), Competitor::opencode("p/y")];
+        let llms = r#"{"providers": {"p": {
+            "settings": {"baseURL": "http://10.0.0.9:1/v1"}, "models": {"x": {}, "y": {}}}}}"#;
+        let pool = LlmConfig::parse(llms.to_owned()).unwrap().models;
         let mut app = app(pool, "true", tmp.path().join("run"));
         let s = screen(&app);
         assert!(s.contains("Judge (from config)"), "{s}");
@@ -931,10 +938,17 @@ mod tests {
         app.judge = Judge {
             name: "my-judge".to_owned(),
             command: ["opencode", "run", "-m", "p/y"].map(str::to_owned).to_vec(),
+            access: Access::Network,
         };
         assert!(screen(&app).contains("my-judge"));
         assert!(model_line(&app, "p/y").contains("JUDGE"));
         assert!(!model_line(&app, "p/x").contains("JUDGE"));
+        assert!(model_line(&app, "p/x").contains("p/x (network)"));
+        assert!(screen(&app).contains("my-judge (network)"));
+
+        // The same command on an API key is not the subscription's judge.
+        app.judge.access = Access::Subscription;
+        assert!(!model_line(&app, "p/y").contains("JUDGE"));
     }
 
     #[test]
@@ -1029,6 +1043,7 @@ mod tests {
             name: "wrong".to_owned(),
             command: vec!["sh".into(), "-c".into(), "echo London".into()],
             timeout_secs: 60,
+            access: Access::Custom,
         };
         let mut app = app(
             vec![sh("right", "echo should-not-run > ran.txt"), wrong],

@@ -1,6 +1,36 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "providers": {
+    // A vendor's own program on its subscription login; API keys in the
+    // environment are hidden from it. Packages: claude-cli, codex-cli, agy-cli.
+    "claude": {
+      "name": "Claude subscription",
+      "package": "claude-cli",
+      "models": { "opus": {}, "sonnet": {}, "haiku": {} }
+    },
+    "chatgpt": {
+      "name": "ChatGPT subscription",
+      "package": "codex-cli",
+      "models": { "gpt-6-astra": {} }
+    },
+    "gemini": {
+      "name": "Google subscription (Antigravity)",
+      "package": "agy-cli",
+      "models": { "gemini-4-hydrogen-high": {}, "gemini-4-hydrogen-low": {} }
+    },
+    // Billed to the API key in the named environment variable.
+    "anthropic": {
+      "env": ["ANTHROPIC_API_KEY"],
+      "models": { "claude-opus-5-5": {}, "claude-haiku-5-5": {} }
+    },
+    // This machine. Ollama forwards ":cloud" models to your ollama.com subscription.
+    "ollama-local": {
+      "name": "Ollama (this machine)",
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:11434/v1" },
+      "models": { "qwen3.5:4b": {}, "glm-5.3:cloud": {} }
+    },
+    // Other machines on the network.
     "ollama-studio": {
       "name": "Ollama (10.0.0.222)",
       "package": "aisdk:@ai-sdk/openai-compatible",

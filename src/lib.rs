@@ -9,14 +9,16 @@
 //!
 //! LLM servers are described in a separate JSON file in opencode's config
 //! format. Agents run with `opencode` get it as `opencode.json` in their
-//! working directory while they run.
+//! working directory while they run. A provider whose `package` is `claude-cli`,
+//! `codex-cli` or `agy-cli` is a subscription: its models run in that vendor's
+//! own program, with API keys hidden so the program uses its login.
 //!
 //! Before any match, every agent is checked: its server is pinged (if remote)
 //! and its port tried (if the server URL names one), then it must answer a
 //! test prompt. The match only starts when every check passes.
 
 use anyhow::{Context, Result, bail, ensure};
-use llm_config_files::Format;
+use llm_config_files::{Access as FileAccess, Format, Model};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -46,6 +48,55 @@ const JUDGE_CHECK_SECS: u64 = 300;
 /// Longest a ping or a port connection may take.
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Variables that make a vendor's program use a key, or another server, instead
+/// of its subscription login.
+const KEY_VARS: [&str; 12] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+];
+
+/// How an agent's model is reached and paid for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Access {
+    /// Served on this machine.
+    Local,
+    /// Served by another machine on the network.
+    Network,
+    /// A vendor's own program on its subscription login; API keys are hidden from it.
+    Subscription,
+    /// Billed to an API key.
+    ApiKey,
+    /// A hosted model paid by subscription, such as an Ollama `:cloud` model.
+    Cloud,
+    /// A command from the TOML config, which sees the environment unchanged.
+    #[default]
+    Custom,
+}
+
+impl Access {
+    /// The kind of access, in words.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Access::Local => "local",
+            Access::Network => "network",
+            Access::Subscription => "subscription",
+            Access::ApiKey => "API key",
+            Access::Cloud => "cloud subscription",
+            Access::Custom => "custom command",
+        }
+    }
+}
+
 /// A competing LLM agent.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +107,8 @@ pub struct Competitor {
     /// Seconds the competitor may work before it is stopped and its partial work judged.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    #[serde(skip)]
+    pub access: Access,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -63,13 +116,51 @@ fn default_timeout_secs() -> u64 {
 }
 
 impl Competitor {
-    /// A competitor that runs `model` (`provider/model` from the LLM config) in opencode.
-    pub fn opencode(model: &str) -> Self {
-        let command = ["opencode", "run", "--auto", "--model", model];
+    /// A competitor that runs a model from the LLM config: in its vendor's program
+    /// if the provider's package names one, else in opencode.
+    fn from_model(model: &Model) -> Self {
+        let name = model.full_name();
+        let id = model.model_id.as_deref().unwrap_or(&model.name);
+        // These packages must never reach opencode, which would fetch them from npm.
+        let vendor: Option<&[&str]> = match model.provider.package.as_deref().map(str::trim) {
+            Some("claude-cli") => Some(&["claude", "-p", "--dangerously-skip-permissions"]),
+            // Agents run in a temp directory, which is not a git repo; codex refuses that without the flag.
+            Some("codex-cli") => Some(&[
+                "codex",
+                "exec",
+                "--sandbox",
+                "workspace-write",
+                "--skip-git-repo-check",
+            ]),
+            // No -p: with it, agy ignores stdin.
+            Some("agy-cli") => Some(&["agy", "--dangerously-skip-permissions"]),
+            _ => None,
+        };
+        let access = match &model.access {
+            _ if vendor.is_some() => Access::Subscription,
+            FileAccess::Subscription { .. } => Access::Cloud,
+            FileAccess::PayAsYouGo { .. } => Access::ApiKey,
+            FileAccess::Local { base_url, .. } => {
+                if Endpoint::parse(base_url).is_some_and(|e| !e.is_remote()) {
+                    Access::Local
+                } else {
+                    Access::Network
+                }
+            }
+        };
+        let (program, id) = match vendor {
+            Some(program) => (program, id),
+            None => (&["opencode", "run", "--auto"][..], name.as_str()),
+        };
         Self {
-            name: model.to_owned(),
-            command: command.map(str::to_owned).to_vec(),
+            command: program
+                .iter()
+                .chain(&["--model", id])
+                .map(|&a| a.to_owned())
+                .collect(),
+            name,
             timeout_secs: default_timeout_secs(),
+            access,
         }
     }
 }
@@ -79,8 +170,22 @@ impl Competitor {
 #[serde(deny_unknown_fields)]
 pub struct Judge {
     pub name: String,
-    /// Program and arguments; the prompt arrives on stdin.
+    /// Program and arguments; the prompt arrives on stdin. In the config file it may
+    /// be left out when `name` is a competitor or a model; see [`Config::judge`].
+    #[serde(default)]
     pub command: Vec<String>,
+    #[serde(skip)]
+    pub access: Access,
+}
+
+impl From<&Competitor> for Judge {
+    fn from(c: &Competitor) -> Self {
+        Self {
+            name: c.name.clone(),
+            command: c.command.clone(),
+            access: c.access,
+        }
+    }
 }
 
 /// Contents of the TOML config file.
@@ -114,7 +219,6 @@ pub fn same_model(a: &[String], b: &[String]) -> bool {
 
 fn check_agent(name: &str, command: &[String]) -> Result<()> {
     ensure!(!name.trim().is_empty(), "agent name must not be empty");
-    ensure!(!command.is_empty(), "agent '{name}' has an empty command");
     ensure!(
         !command.iter().any(|a| a.contains(PROMPT_PLACEHOLDER)),
         "agent '{name}' command contains {PROMPT_PLACEHOLDER}; remove it, the prompt is now sent on stdin"
@@ -138,6 +242,11 @@ impl Config {
         for c in &config.competitors {
             check_agent(&c.name, &c.command)?;
             ensure!(
+                !c.command.is_empty(),
+                "agent '{}' has an empty command",
+                c.name
+            );
+            ensure!(
                 c.timeout_secs > 0,
                 "competitor '{}' timeout_secs must be positive",
                 c.name
@@ -156,11 +265,25 @@ impl Config {
     pub fn pool(&self, llms: &LlmConfig) -> Vec<Competitor> {
         let mut pool = self.competitors.clone();
         for model in &llms.models {
-            if !pool.iter().any(|c| &c.name == model) {
-                pool.push(Competitor::opencode(model));
+            if !pool.iter().any(|c| c.name == model.name) {
+                pool.push(model.clone());
             }
         }
         pool
+    }
+
+    /// The judge, with its command taken from the `pool` member it names if it has none.
+    pub fn judge(&self, pool: &[Competitor]) -> Result<Judge> {
+        if !self.judge.command.is_empty() {
+            return Ok(self.judge.clone());
+        }
+        let name = &self.judge.name;
+        pool.iter()
+            .find(|c| &c.name == name)
+            .map(Judge::from)
+            .with_context(|| {
+                format!("judge '{name}' has no command and is not a model in the LLM config")
+            })
     }
 }
 
@@ -169,8 +292,8 @@ impl Config {
 pub struct LlmConfig {
     /// The file as read; written verbatim as each opencode agent's project config.
     pub text: String,
-    /// Every `provider/model` it defines and does not disable.
-    pub models: Vec<String>,
+    /// Every `provider/model` it defines and does not disable, ready to compete.
+    pub models: Vec<Competitor>,
     /// Server of each `provider/model` that has a `settings.baseURL`.
     pub endpoints: HashMap<String, Endpoint>,
     /// Providers and models in the file that were left out, and why.
@@ -195,7 +318,7 @@ impl LlmConfig {
             "found {format} config, need {} (\"providers\", not \"provider\")",
             Format::LATEST
         );
-        let models = file.models.iter().map(|m| m.full_name()).collect();
+        let models = file.models.iter().map(Competitor::from_model).collect();
         let endpoints = file
             .models
             .iter()
@@ -253,6 +376,18 @@ impl Endpoint {
     pub fn is_remote(&self) -> bool {
         !matches!(self.host.as_str(), "localhost" | "127.0.0.1" | "::1")
     }
+}
+
+/// The process that runs an agent `command`, with API keys hidden from a subscription.
+fn agent_process(command: &[String], access: Access) -> Command {
+    let mut process = Command::new(&command[0]);
+    process.args(&command[1..]);
+    if access == Access::Subscription {
+        for var in KEY_VARS {
+            process.env_remove(var);
+        }
+    }
+    process
 }
 
 /// One ICMP echo to `host`, using the system `ping`.
@@ -532,6 +667,7 @@ impl Match {
         let judged = self.run_agent(
             &self.judge.name,
             &self.judge.command,
+            self.judge.access,
             &judge_prompt(&self.task, &labels),
             &arena,
             &verdict_path,
@@ -562,13 +698,21 @@ impl Match {
 
     /// Check every competitor and the judge in parallel; fail if any check fails.
     fn preflight(&self, logs: &Path) -> Result<()> {
-        let agents: Vec<(&str, &[String], u64)> = self
+        let agents: Vec<(&str, &[String], Access, u64)> = self
             .competitors
             .iter()
-            .map(|c| (c.name.as_str(), c.command.as_slice(), c.timeout_secs))
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.command.as_slice(),
+                    c.access,
+                    c.timeout_secs,
+                )
+            })
             .chain([(
                 self.judge.name.as_str(),
                 self.judge.command.as_slice(),
+                self.judge.access,
                 JUDGE_CHECK_SECS,
             )])
             .collect();
@@ -576,10 +720,10 @@ impl Match {
             let handles: Vec<_> = agents
                 .iter()
                 .enumerate()
-                .map(|(index, &(name, command, secs))| {
+                .map(|(index, &(name, command, access, secs))| {
                     scope.spawn(move || {
                         let limit = Duration::from_secs(secs);
-                        self.check(index, name, command, limit, logs)
+                        self.check(index, name, command, access, limit, logs)
                             .err()
                             .map(|e| format!("{name}: {e:#}"))
                     })
@@ -606,6 +750,7 @@ impl Match {
         index: usize,
         name: &str,
         command: &[String],
+        access: Access,
         limit: Duration,
         logs: &Path,
     ) -> Result<()> {
@@ -632,8 +777,15 @@ impl Match {
                 .prefix("cagematch-check-")
                 .tempdir()
                 .context("creating check directory")?;
-            let finish =
-                self.run_agent(name, command, CHECK_PROMPT, work.path(), &log, Some(limit))?;
+            let finish = self.run_agent(
+                name,
+                command,
+                access,
+                CHECK_PROMPT,
+                work.path(),
+                &log,
+                Some(limit),
+            )?;
             ensure!(
                 finish == Finish::Completed,
                 "test prompt {}",
@@ -683,6 +835,7 @@ impl Match {
             .run_agent(
                 &agent.name,
                 &agent.command,
+                agent.access,
                 &prompt,
                 work.path(),
                 &log,
@@ -714,10 +867,12 @@ impl Match {
     /// Run `command` in `dir` with `prompt` on stdin, sending stdout and stderr to `log`. Stops at `limit`,
     /// if given, or on cancel. Whatever the agent left running in its process group
     /// is killed. An `opencode` agent gets the LLM config as its project config.
+    #[allow(clippy::too_many_arguments)]
     fn run_agent(
         &self,
         name: &str,
         command: &[String],
+        access: Access,
         prompt: &str,
         dir: &Path,
         log: &Path,
@@ -737,8 +892,7 @@ impl Match {
         }
         let out = File::create(log).with_context(|| format!("creating log {}", log.display()))?;
         let err = out.try_clone().context("duplicating log handle")?;
-        let mut child = Command::new(&command[0])
-            .args(&command[1..])
+        let mut child = agent_process(command, access)
             .current_dir(dir)
             .stdin(prompt_file)
             .stdout(out)
@@ -832,8 +986,88 @@ mod tests {
         assert!(
             llms.models
                 .iter()
-                .any(|m| m == "ollama-studio/qwen4:35b-a3b")
+                .any(|m| m.name == "ollama-studio/qwen4:35b-a3b")
         );
+        // The example config's judge is a subscription model of the default LLM config.
+        let config = Config::parse(include_str!("../cagematch.example.toml")).unwrap();
+        let judge = config.judge(&config.pool(&llms)).unwrap();
+        assert_eq!(judge.access, Access::Subscription);
+    }
+
+    #[test]
+    fn llm_config_tells_the_kinds_of_access_apart() {
+        let llms = LlmConfig::parse(
+            r#"{"providers": {
+                "here": {"settings": {"baseURL": "http://127.0.0.1:1/v1"}, "models": {"m": {}, "m:cloud": {}}},
+                "lan": {"settings": {"baseURL": "http://10.0.0.9:1/v1"}, "models": {"m": {}}},
+                "anthropic": {"env": ["ANTHROPIC_API_KEY"], "models": {"m": {}}},
+                "claude": {"package": "claude-cli", "models": {"opus": {}}},
+                "chatgpt": {"package": "codex-cli", "models": {"gpt": {}}},
+                "gemini": {"package": "agy-cli", "models": {"g": {}}}
+            }}"#
+            .to_owned(),
+        )
+        .unwrap();
+        let got: HashMap<&str, (Access, String)> = llms
+            .models
+            .iter()
+            .map(|c| (c.name.as_str(), (c.access, c.command.join(" "))))
+            .collect();
+        let opencode = |m: &str| format!("opencode run --auto --model {m}");
+        for (name, access, command) in [
+            ("here/m", Access::Local, opencode("here/m")),
+            ("here/m:cloud", Access::Cloud, opencode("here/m:cloud")),
+            ("lan/m", Access::Network, opencode("lan/m")),
+            ("anthropic/m", Access::ApiKey, opencode("anthropic/m")),
+            (
+                "claude/opus",
+                Access::Subscription,
+                "claude -p --dangerously-skip-permissions --model opus".to_owned(),
+            ),
+            (
+                "chatgpt/gpt",
+                Access::Subscription,
+                "codex exec --sandbox workspace-write --skip-git-repo-check --model gpt".to_owned(),
+            ),
+            (
+                "gemini/g",
+                Access::Subscription,
+                "agy --dangerously-skip-permissions --model g".to_owned(),
+            ),
+        ] {
+            assert_eq!(got[name], (access, command), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_subscription_hides_api_keys() {
+        let hidden = |access| {
+            agent_process(&["claude".to_owned()], access)
+                .get_envs()
+                .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v.is_none())
+        };
+        assert!(hidden(Access::Subscription));
+        assert!(!hidden(Access::ApiKey));
+        assert!(!hidden(Access::Custom));
+    }
+
+    #[test]
+    fn judge_without_a_command_is_looked_up_by_name() {
+        let toml = |name: &str| format!("[judge]\nname = \"{name}\"");
+        let llms = LlmConfig::parse(
+            r#"{"providers": {"claude": {"package": "claude-cli", "models": {"opus": {}}}}}"#
+                .to_owned(),
+        )
+        .unwrap();
+        let judge = |name: &str| {
+            let config = Config::parse(&toml(name)).unwrap();
+            config.judge(&config.pool(&llms))
+        };
+        let found = judge("claude/opus").unwrap();
+        assert_eq!(found.access, Access::Subscription);
+        assert_eq!(found.command[0], "claude");
+        let missing = judge("claude/typo").unwrap_err().to_string();
+        assert!(missing.contains("claude/typo"), "{missing}");
     }
 
     #[test]
@@ -859,7 +1093,8 @@ mod tests {
         }"#;
         let llms = LlmConfig::parse(text.to_owned()).unwrap();
         assert_eq!(llms.text, text, "agents get the file verbatim");
-        assert_eq!(llms.models, ["p/x", "p/y"]);
+        let names: Vec<&str> = llms.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["p/x", "p/y"]);
         assert_eq!(llms.endpoints["p/x"].host, "h");
         assert_eq!(llms.endpoints["p/y"].host, "other");
         assert_eq!(llms.warnings.len(), 1, "{:?}", llms.warnings);
@@ -873,7 +1108,6 @@ mod tests {
             r#"{"providers": {"p": {"models": {"x": {}, "y": {}}}, "q": {}}}"#.to_owned(),
         )
         .unwrap();
-        assert_eq!(llms.models, ["p/x", "p/y"]);
         let pool = config.pool(&llms);
         let names: Vec<&str> = pool.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["a", "p/x", "p/y"]);

@@ -2,26 +2,24 @@
 # prompt is written to a temp file and sent to the command on stdin.
 # Competitors run in parallel, each in its own fresh temp directory.
 #
-# The TUI offers these competitors plus every model in the LLM config
-# (llms.json, or --llms FILE), run with opencode. Competitors are optional here.
+# The TUI offers every model in the LLM config (llms.json, or --llms FILE),
+# which also says how each is reached: local, network, subscription, API key or
+# cloud subscription. Add competitors here only for other commands.
 
 # Skills competitors are told to use when run with --ui (default shown).
 ui_skills = ["hallmark"]
 
 # Each competitor may set timeout_secs (default 300). When it runs out the
 # competitor is stopped and its partial work is judged. The judge has no limit.
+# A command here sees your environment unchanged, so claude would use
+# ANTHROPIC_API_KEY if it is set.
+#
+# [[competitors]]
+# name = "claude-plan"
+# command = ["claude", "-p", "--permission-mode", "acceptEdits", "--model", "opus"]
 
-[[competitors]]
-name = "claude-opus"
-command = ["claude", "-p", "--dangerously-skip-permissions", "--model", "opus"]
-
-[[competitors]]
-name = "codex"
-# Competitors run in a temp directory, which is not a git repo; codex refuses that without the flag.
-command = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check"]
-
-# The judge runs inside the arena directory holding entry-1..N. This is the
+# The judge runs inside the arena directory holding entry-1..N. Name a model
+# from the LLM config, or give a command as for a competitor. This is the
 # default; in the TUI, Enter on a model makes it the judge for that session.
 [judge]
-name = "claude-judge"
-command = ["claude", "--model", "opus", "--allowedTools", "Read,Glob,Grep,Bash", "-p"]
+name = "claude/opus"
