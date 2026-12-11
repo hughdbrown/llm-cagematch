@@ -497,9 +497,26 @@ pub struct Entry {
 #[derive(Debug)]
 pub struct Outcome {
     pub entries: Vec<Entry>,
-    /// Name of the competitor the judge picked, if its verdict named one.
+    /// Name of the competitor the judge picked, if its verdict named one and
+    /// not every competitor failed.
     pub winner: Option<String>,
     pub verdict_path: PathBuf,
+}
+
+/// Whether no entry is worth a win. Being stopped at the time limit is not a failure.
+fn all_failed(entries: &[Entry]) -> bool {
+    entries.iter().all(|e| e.finish == Finish::Failed)
+}
+
+impl Outcome {
+    /// Who won, or why nobody did.
+    pub fn headline(&self) -> String {
+        match &self.winner {
+            Some(w) => format!("Winner: {w}"),
+            None if all_failed(&self.entries) => "No winner: every model failed".to_owned(),
+            None => "Judge named no winner".to_owned(),
+        }
+    }
 }
 
 /// A file-name-safe version of `text`: runs of other characters become `-`.
@@ -701,12 +718,10 @@ impl Match {
             ),
         }
         let verdict = fs::read_to_string(&verdict_path).context("reading verdict")?;
-        let winner = parse_winner(&verdict).and_then(|label| {
-            entries
-                .iter()
-                .find(|e| e.label == label)
-                .map(|e| e.name.clone())
-        });
+        let winner = parse_winner(&verdict)
+            .filter(|_| !all_failed(&entries))
+            .and_then(|label| entries.iter().find(|e| e.label == label))
+            .map(|e| e.name.clone());
         Ok(Outcome {
             entries,
             winner,

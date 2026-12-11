@@ -393,3 +393,41 @@ fn a_missing_config_says_what_to_copy_and_which_flag_to_pass() {
     let e = Config::load(tmp.path()).unwrap_err().to_string();
     assert!(e.starts_with("reading config"), "{e}");
 }
+
+#[test]
+fn failed_entries_are_judged_but_win_only_if_another_did_not_fail() {
+    let agent = |name: &str, script: &str, secs: u64| {
+        format!(
+            "[[competitors]]\nname = \"{name}\"\ntimeout_secs = {secs}\ncommand = [\"sh\", \"-c\", \
+             \"case $(cat) in *capital*) echo Paris; exit 0;; esac; {script}\"]\n"
+        )
+    };
+    let judge = agent("judge", "echo 'WINNER: entry-1'", 1)
+        .replace("[[competitors]]", "[judge]")
+        .replace("timeout_secs = 1\n", "");
+    let tmp = tempfile::tempdir().unwrap();
+
+    let failed = agent("a", "exit 1", 60) + &agent("b", "exit 1", 60) + &judge;
+    let outcome = play(
+        &Config::parse(&failed).unwrap(),
+        LLMS,
+        "x",
+        &[],
+        &tmp.path().join("failed"),
+    );
+    assert_eq!(outcome.winner, None);
+    let verdict = fs::read_to_string(&outcome.verdict_path).unwrap();
+    assert!(verdict.contains("WINNER: entry-1"), "still judged");
+
+    // Running out of time is not failing: partial work can win.
+    let late = agent("a", "sleep 30", 1) + &agent("b", "exit 1", 60) + &judge;
+    let outcome = play(
+        &Config::parse(&late).unwrap(),
+        LLMS,
+        "x",
+        &[],
+        &tmp.path().join("late"),
+    );
+    assert_eq!(outcome.entries[0].finish, Finish::TimedOut);
+    assert_eq!(outcome.winner.as_deref(), Some("a"));
+}

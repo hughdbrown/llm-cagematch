@@ -516,10 +516,7 @@ impl Run {
     /// The result and its folder.
     fn summary(&self) -> String {
         let result = match &self.result {
-            Some(Ok(o)) => match &o.winner {
-                Some(w) => format!("Winner: {w}"),
-                None => "Judge named no winner".to_owned(),
-            },
+            Some(Ok(o)) => o.headline(),
             Some(Err(e)) => format!("Error: {e}"),
             None => "Cancelled".to_owned(),
         };
@@ -719,12 +716,12 @@ impl Run {
 
         let headline = match &self.result {
             None => format!("Match running → {}", self.out.display()).yellow(),
-            Some(Ok(o)) => match &o.winner {
-                Some(w) => format!("Winner: {w}   → {}", self.out.display())
+            Some(Ok(o)) if o.winner.is_some() => {
+                format!("{}   → {}", o.headline(), self.out.display())
                     .green()
-                    .bold(),
-                None => "Judge named no winner (Enter on the judge row)".yellow(),
-            },
+                    .bold()
+            }
+            Some(Ok(o)) => format!("{} (Enter on a row says why)", o.headline()).yellow(),
             Some(Err(e)) => format!("Error: {e}").red(),
         };
         frame.render_widget(Paragraph::new(headline), title);
@@ -1240,6 +1237,26 @@ mod tests {
         assert!(tmp.path().join("run-2/verdict.md").exists());
         let summary = app.summary().unwrap();
         assert_eq!(summary.matches("Winner: alpha").count(), 2, "{summary}");
+    }
+
+    #[test]
+    fn no_winner_is_shown_when_every_model_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app(
+            vec![sh("alpha", "exit 1"), sh("beta", "exit 1")],
+            "echo 'WINNER: entry-1'",
+            tmp.path().join("run"),
+        );
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        ctrl(&mut app, 'r');
+        wait_done(&mut app);
+        let s = screen(&app);
+        assert!(s.contains("No winner: every model failed"), "{s}");
+        assert!(!s.contains("Winner: alpha"), "{s}");
+        let summary = app.summary().unwrap();
+        assert!(summary.starts_with("No winner: every model failed"));
     }
 
     #[test]
